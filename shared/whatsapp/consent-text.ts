@@ -42,7 +42,7 @@ export const WHATSAPP_CONSENT_TEXTS = {
   "optin-ar1": {
     primary: "ar",
     ar: "أوافق على أن ترسل لي Percé رسائل عبر واتساب على رقم الهاتف أعلاه بخصوص طلبي: تأكيد الطلب وتحديثاته. يمكنني إيقاف هذه الرسائل في أي وقت بالرد بكلمة «إيقاف».",
-    en: "I agree that Percé may send me WhatsApp messages at the phone number above about my order: its confirmation and order updates. I can stop these messages at any time by replying “إيقاف” or STOP.",
+    en: "I agree that Percé may send me WhatsApp messages at the phone number above about my order: its confirmation and order updates. I can stop these messages at any time by replying “\u2068إيقاف\u2069” or STOP.",
   },
   /**
    * PROPOSED (pending legal review), Arabic-primary: the WhatsApp option of
@@ -52,9 +52,11 @@ export const WHATSAPP_CONSENT_TEXTS = {
    * is a phone call, so it is never a condition of buying.
    */
   "choice-ar1": {
+    // \u2068…\u2069 (first-strong isolate) keep the quoted Arabic word and its
+    // quotation marks in order inside the English sentence.
     primary: "ar",
     ar: "عبر واتساب — أوافق على استلام رسائل من Percé عبر واتساب على رقم الهاتف أعلاه بخصوص هذا الطلب: تأكيده وتحديثاته. يمكنني إيقافها في أي وقت بالرد بكلمة «إيقاف».",
-    en: "On WhatsApp — I agree to receive messages from Percé on WhatsApp at the phone number above about this order: its confirmation and order updates. I can stop them at any time by replying “إيقاف” or STOP.",
+    en: "On WhatsApp — I agree to receive messages from Percé on WhatsApp at the phone number above about this order: its confirmation and order updates. I can stop them at any time by replying “\u2068إيقاف\u2069” or STOP.",
   },
 } as const satisfies Record<string, ConsentEntry>;
 

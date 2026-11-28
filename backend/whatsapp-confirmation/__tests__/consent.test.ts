@@ -22,6 +22,7 @@ import {
 } from "#root/shared/whatsapp/consent-text";
 import { checkoutConsentRequired, checkoutOptInVisible } from "../eligibility";
 import { anonymizeIp, consentRequestDetails, planCheckoutConsent } from "../consent";
+import { isOptOutText } from "../webhook-parse";
 
 /**
  * The WhatsApp acknowledgment at checkout. With the rollout switch
@@ -231,7 +232,9 @@ describe("checkout-v3: required confirmation-channel choice (switch on)", () => 
     const wa = WHATSAPP_CONSENT_TEXTS[CONFIRMATION_CHOICE_VERSION];
     expect(wa.primary).toBe("ar");
     expect(wa.ar).toMatch(/Percé.*واتساب.*رقم الهاتف أعلاه.*«إيقاف»/);
-    expect(wa.en).toMatch(/Percé.*WhatsApp.*phone number above.*“إيقاف” or STOP/);
+    expect(wa.en).toMatch(/Percé.*WhatsApp.*phone number above.*“\u2068إيقاف\u2069” or STOP/);
+    // The bidi isolates never stop an opt-out: the STOP parser ignores them.
+    expect(isOptOutText("\u2068إيقاف\u2069")).toBe(true);
     for (const loc of ["en", "ar"] as const) {
       expect(CONFIRMATION_CHOICE_TEXT[loc].notice).toMatch(/Percé/);
       expect(CONFIRMATION_CHOICE_TEXT[loc].phone).toMatch(/Percé/);
