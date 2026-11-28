@@ -2,11 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
-  CONFIRMATION_CHOICE_TEXT,
-  CONFIRMATION_CHOICE_VERSION,
   CURRENT_WHATSAPP_CONSENT_VERSION,
   ENGLISH_TRANSLATION_LABEL,
-  MANDATORY_CHOICE_CONSENT_VERSION,
   WHATSAPP_CONSENT_REQUIRED_MESSAGE,
   WHATSAPP_CONSENT_TEXTS,
 } from "#root/shared/whatsapp/consent-text";
@@ -18,15 +15,13 @@ import {
  * choice is required (WHATSAPP_CHECKOUT_CONSENT_REQUIRED). The page must:
  *   - hide everything unless the server says so (and on any lookup failure);
  *   - show it for cash on delivery only;
- *   - switch OFF: an optional opt-in checkbox, never pre-ticked;
- *   - switch ON (checkout-v3): a required choice "On WhatsApp" (the explicit
- *     opt-in) / "By phone call" (no WhatsApp), nothing preselected; no order
- *     until one is chosen (inline error in the checkout language);
- *   - send whatsappOptIn=true ONLY for the ticked box or the WhatsApp choice,
- *     and the channel for the choice;
- *   - drop a tick / choice as soon as the block hides;
- *   - when the server refuses an order for a missing choice (e.g. the lookup
- *     failed), show the choice so the shopper can pick and resubmit.
+ *   - show the same consent checkbox either way, never pre-ticked;
+ *   - switch OFF: optional; switch ON: REQUIRED — no order until it is
+ *     ticked (inline error in the checkout language); no phone alternative;
+ *   - send whatsappOptIn=true ONLY for a visible, ticked box;
+ *   - drop a tick as soon as the box hides;
+ *   - when the server refuses an order for a missing tick (e.g. the lookup
+ *     failed), show the box so the shopper can tick it and resubmit.
  * Same harness as checkout-governorate-ssr.test.tsx.
  */
 const optIn = vi.fn();
@@ -85,8 +80,8 @@ const pilotServer = (input?: { phone?: string }) => {
 /** What the server answers in live with WHATSAPP_CHECKOUT_CONSENT_REQUIRED=true / unset. */
 const LIVE_REQUIRED = { enabled: true, required: true };
 const LIVE_OPTIONAL = { enabled: true, required: false };
-const EN_ERR = /Please choose how we should confirm your order/;
-const AR_ERR = /يرجى اختيار طريقة تأكيد طلبك/;
+const EN_ERR = /Please tick this box to place your order/;
+const AR_ERR = /يرجى تحديد هذا المربع لإتمام طلبك/;
 
 type Sent = {
   whatsappOptIn?: boolean;
@@ -99,9 +94,9 @@ type Sent = {
 
 // checkout-modern ids
 const optInBox = () => document.getElementById("whatsappOptIn") as HTMLInputElement | null;
-const waRadio = () => document.getElementById("whatsappChannel") as HTMLInputElement | null;
-const phoneRadio = () => document.getElementById("whatsappChannel-phone") as HTMLInputElement | null;
+/** The WhatsApp/phone radio choice was removed: none of it may ever render. */
 const choiceBlock = () => document.querySelector("[data-testid=whatsapp-confirmation-choice]");
+const noRadios = () => document.querySelectorAll("input[type=radio][name=whatsappChannel]").length === 0;
 const type = (id: string, value: string) => fireEvent.change(document.getElementById(id) as HTMLInputElement, { target: { value } });
 const placeOrderButton = () =>
   screen.getAllByRole("button").find((b) => b.getAttribute("type") === "submit" && /place order|إتمام الطلب/i.test(b.textContent ?? "")) as HTMLElement;
@@ -254,91 +249,63 @@ describe("checkout — switch OFF (default): optional opt-in checkbox, as before
   });
 });
 
-describe("checkout — switch ON: required confirmation-channel choice (checkout-v3, modern)", () => {
-  it("shows the contractual notice and two choices, nothing preselected; no choice blocks the order", async () => {
+describe("checkout — switch ON: the same checkbox, REQUIRED (checkout-modern)", () => {
+  it("never pre-ticked, marked required, no radio choice anywhere; unticked blocks the order with an inline error and focus", async () => {
     optIn.mockResolvedValue(LIVE_REQUIRED);
     render(tree());
-    await waitFor(() => expect(choiceBlock()).not.toBeNull());
-    expect(optInBox()).toBeNull(); // no checkbox in this mode
-    expect(waRadio()?.checked).toBe(false);
-    expect(phoneRadio()?.checked).toBe(false);
-    const en = CONFIRMATION_CHOICE_TEXT.en;
-    for (const text of [en.legend, en.notice, en.phone, en.fallback]) expect(screen.getByText(text), text).toBeTruthy();
-    // The WhatsApp option: Arabic-primary wording + English translation (= the recorded text).
-    expect(MANDATORY_CHOICE_CONSENT_VERSION).toBe(CONFIRMATION_CHOICE_VERSION);
-    expectConsentWording(CONFIRMATION_CHOICE_VERSION, "en");
-    // The wording is inside the WhatsApp radio's label (its accessible name).
-    expect(document.querySelector("label[for=whatsappChannel] [data-testid=whatsapp-consent-wording]")).not.toBeNull();
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    expect(choiceBlock()).toBeNull();
+    expect(noRadios()).toBe(true);
+    expect(optInBox()?.checked).toBe(false);
+    expect(optInBox()?.getAttribute("aria-required")).toBe("true");
+    expectConsentWording(CURRENT_WHATSAPP_CONSENT_VERSION, "en");
     await fill(OTHER);
     expect(await pressPlaceOrder()).toBeNull();
     expect(createOrder).not.toHaveBeenCalled();
     expect(await screen.findByText(EN_ERR)).toBeTruthy();
-    expect(waRadio()?.getAttribute("aria-invalid")).toBe("true");
-    expect(document.activeElement).toBe(waRadio());
-  });
-
-  it("choosing WhatsApp: whatsappOptIn=true, channel whatsapp, version checkout-v3", async () => {
-    optIn.mockResolvedValue(LIVE_REQUIRED);
-    render(tree());
-    await fill(OTHER);
-    await waitFor(() => expect(waRadio()).not.toBeNull());
-    fireEvent.click(waRadio() as HTMLInputElement);
-    expect(await submit()).toMatchObject({
+    expect(optInBox()?.getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(optInBox());
+    fireEvent.click(optInBox() as HTMLInputElement);
+    const sent = await submit();
+    expect(sent).toMatchObject({
       whatsappOptIn: true,
-      whatsappConfirmationChannel: "whatsapp",
-      whatsappConsentVersion: MANDATORY_CHOICE_CONSENT_VERSION,
+      whatsappConsentVersion: CURRENT_WHATSAPP_CONSENT_VERSION,
       whatsappConsentLocale: "en",
       customerPhone: OTHER,
       paymentMethod: "cod",
     });
+    // No phone alternative is ever sent.
+    expect(sent.whatsappConfirmationChannel).toBeUndefined();
   });
 
-  it("choosing a phone call: whatsappOptIn=false, channel phone — never consent", async () => {
-    optIn.mockResolvedValue(LIVE_REQUIRED);
-    render(tree());
-    await fill(OTHER);
-    await waitFor(() => expect(phoneRadio()).not.toBeNull());
-    fireEvent.click(phoneRadio() as HTMLInputElement);
-    expect(await submit()).toMatchObject({ whatsappOptIn: false, whatsappConfirmationChannel: "phone" });
-    // Changing one's mind to WhatsApp sends the opt-in instead.
-    fireEvent.click(waRadio() as HTMLInputElement);
-    expect(await submit()).toMatchObject({ whatsappOptIn: true, whatsappConfirmationChannel: "whatsapp" });
-  });
-
-  it("Arabic: Arabic notice and options; the Arabic error; the language is sent", async () => {
+  it("Arabic: Arabic wording only, Arabic error, the language is sent", async () => {
     optIn.mockResolvedValue(LIVE_REQUIRED);
     render(tree("ar"));
     await fill(OTHER);
-    await waitFor(() => expect(choiceBlock()).not.toBeNull());
-    const ar = CONFIRMATION_CHOICE_TEXT.ar;
-    for (const text of [ar.legend, ar.notice, ar.phone, ar.fallback]) expect(screen.getByText(text), text).toBeTruthy();
-    expectConsentWording(CONFIRMATION_CHOICE_VERSION, "ar");
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    expectConsentWording(CURRENT_WHATSAPP_CONSENT_VERSION, "ar");
     expect(await pressPlaceOrder()).toBeNull();
     expect(await screen.findByText(AR_ERR)).toBeTruthy();
-    fireEvent.click(waRadio() as HTMLInputElement);
-    expect(await submit()).toMatchObject({ whatsappOptIn: true, whatsappConfirmationChannel: "whatsapp", whatsappConsentLocale: "ar" });
+    fireEvent.click(optInBox() as HTMLInputElement);
+    expect(await submit()).toMatchObject({ whatsappOptIn: true, whatsappConsentLocale: "ar" });
   });
 
-  it("card payment: the choice is hidden (no WhatsApp for a paid order), a choice is dropped, and it does not block", async () => {
+  it("card payment: the box is hidden (no WhatsApp for a paid order), a tick is dropped, and it does not block", async () => {
     optIn.mockResolvedValue(LIVE_REQUIRED);
     methods.mockResolvedValue({ methods: [...COD_ONLY.methods, { id: "paymob", label: "Card", description: "" }] });
     render(tree());
     await fill(OTHER);
     type("email", "mona@example.test");
-    await waitFor(() => expect(waRadio()).not.toBeNull());
-    fireEvent.click(waRadio() as HTMLInputElement);
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    fireEvent.click(optInBox() as HTMLInputElement);
     const card = document.querySelector("input[name='paymentMethod'][value='paymob']") as HTMLInputElement;
     await waitFor(() => expect(card).toBeTruthy());
     fireEvent.click(card);
-    await waitFor(() => expect(choiceBlock()).toBeNull());
-    const sent = await submit();
-    expect(sent).toMatchObject({ whatsappOptIn: false, paymentMethod: "paymob" });
-    expect(sent.whatsappConfirmationChannel).toBeUndefined();
-    // Back to COD: the choice is back, empty, and required again.
+    await waitFor(() => expect(optInBox()).toBeNull());
+    expect(await submit()).toMatchObject({ whatsappOptIn: false, paymentMethod: "paymob" });
     fireEvent.click(document.querySelector("input[name='paymentMethod'][value='cod']") as HTMLInputElement);
-    await waitFor(() => expect(waRadio()).not.toBeNull());
-    expect(waRadio()?.checked).toBe(false);
-    expect(phoneRadio()?.checked).toBe(false);
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    expect(optInBox()?.checked).toBe(false);
     expect(await pressPlaceOrder()).toBeNull();
   });
 
@@ -347,44 +314,46 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     render(tree());
     await fill(OTHER);
     await waitFor(() => expect(optIn).toHaveBeenCalledWith({ phone: OTHER }));
-    expect(choiceBlock()).toBeNull();
+    expect(optInBox()).toBeNull();
     expect((await submit()).whatsappOptIn).toBe(false);
     type("phoneNumber", ALLOWED);
-    await waitFor(() => expect(choiceBlock()).not.toBeNull());
+    await waitFor(() => expect(optInBox()).not.toBeNull());
     expect(await pressPlaceOrder()).toBeNull();
-    fireEvent.click(waRadio() as HTMLInputElement);
+    fireEvent.click(optInBox() as HTMLInputElement);
     expect(await submit()).toMatchObject({ whatsappOptIn: true, customerPhone: ALLOWED });
   });
 
-  it("pilot: a choice is dropped the moment the number stops qualifying, and is not restored", async () => {
+  it("pilot: a tick is dropped the moment the number stops qualifying, and is not restored", async () => {
     optIn.mockImplementation(pilotServer);
     render(tree());
     await fill(ALLOWED);
-    await waitFor(() => expect(waRadio()).not.toBeNull());
-    fireEvent.click(waRadio() as HTMLInputElement);
-    expect(waRadio()?.checked).toBe(true);
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    fireEvent.click(optInBox() as HTMLInputElement);
     type("phoneNumber", OTHER);
-    await waitFor(() => expect(choiceBlock()).toBeNull());
+    await waitFor(() => expect(optInBox()).toBeNull());
     type("phoneNumber", ALLOWED);
-    await waitFor(() => expect(waRadio()).not.toBeNull());
-    expect(waRadio()?.checked).toBe(false);
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    expect(optInBox()?.checked).toBe(false);
     expect(await pressPlaceOrder()).toBeNull();
   });
 
-  it("server refusal (lookup failed): the choice appears empty with the checkout's own message; picking places the order", async () => {
+  it("server refusal (lookup failed / old page): the box appears unticked with the checkout's own message; ticking places the order", async () => {
     optIn.mockRejectedValue(new Error("network down"));
     createOrder.mockResolvedValueOnce({ success: false, error: WHATSAPP_CONSENT_REQUIRED_MESSAGE });
     render(tree());
     await fill(OTHER);
     await waitFor(() => expect(optIn).toHaveBeenCalled());
-    expect(choiceBlock()).toBeNull();
+    expect(optInBox()).toBeNull();
     expect((await submit()).whatsappOptIn).toBe(false);
-    await waitFor(() => expect(choiceBlock()).not.toBeNull());
-    expect(waRadio()?.checked).toBe(false);
+    await waitFor(() => expect(optInBox()).not.toBeNull());
+    expect(optInBox()?.checked).toBe(false);
     expect(screen.getAllByText(EN_ERR).length).toBeGreaterThan(0);
     expect(screen.queryByText(WHATSAPP_CONSENT_REQUIRED_MESSAGE)).toBeNull();
-    fireEvent.click(phoneRadio() as HTMLInputElement);
-    expect(await submit()).toMatchObject({ whatsappOptIn: false, whatsappConfirmationChannel: "phone" });
+    expect(noRadios()).toBe(true);
+    // Forced box is required: an unticked retry is blocked, a tick goes through.
+    expect(await pressPlaceOrder()).toBeNull();
+    fireEvent.click(optInBox() as HTMLInputElement);
+    expect(await submit()).toMatchObject({ whatsappOptIn: true });
   });
 
   it("Arabic server refusal: Arabic error, not the raw server text", async () => {
@@ -394,17 +363,16 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     await fill(OTHER);
     await waitFor(() => expect(optIn).toHaveBeenCalled());
     await submit();
-    await waitFor(() => expect(choiceBlock()).not.toBeNull());
+    await waitFor(() => expect(optInBox()).not.toBeNull());
     expect(screen.getAllByText(AR_ERR).length).toBeGreaterThan(0);
-    expect(screen.queryByText(/Please choose/)).toBeNull();
-    fireEvent.click(waRadio() as HTMLInputElement);
+    expect(screen.queryByText(/Please tick/)).toBeNull();
+    fireEvent.click(optInBox() as HTMLInputElement);
     expect(await submit()).toMatchObject({ whatsappOptIn: true, whatsappConsentLocale: "ar" });
   });
 });
 
-describe("checkout — switch ON: required confirmation-channel choice (checkout-v3, editorial)", () => {
-  const wa = () => document.getElementById("checkout-whatsapp-channel") as HTMLInputElement | null;
-  const phone = () => document.getElementById("checkout-whatsapp-channel-phone") as HTMLInputElement | null;
+describe("checkout — switch ON: the same checkbox, REQUIRED (checkout-editorial)", () => {
+  const box = () => document.getElementById("checkout-whatsapp-opt-in") as HTMLInputElement | null;
   const formOf = () => document.getElementById("checkout-phone")?.closest("form") as HTMLFormElement;
   const submitForm = async () => {
     const before = createOrder.mock.calls.length;
@@ -424,28 +392,21 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     type("checkout-city", "Cairo");
   };
 
-  it("no choice blocks with an inline error (focus on the first option); each choice is sent as such", async () => {
+  it("unticked blocks with an inline error (focus on the box); ticked sends the consent", async () => {
     templateId = "checkout-editorial";
     optIn.mockResolvedValue(LIVE_REQUIRED);
     render(tree());
-    await waitFor(() => expect(wa()).not.toBeNull());
-    expect(document.getElementById("checkout-whatsapp-opt-in")).toBeNull();
-    expect(wa()?.checked).toBe(false);
-    expect(phone()?.checked).toBe(false);
-    expectConsentWording(CONFIRMATION_CHOICE_VERSION, "en");
-    expect(document.querySelector("label[for=checkout-whatsapp-channel] [data-testid=whatsapp-consent-wording]")).not.toBeNull();
+    await waitFor(() => expect(box()).not.toBeNull());
+    expect(noRadios()).toBe(true);
+    expect(box()?.checked).toBe(false);
+    expect(box()?.getAttribute("aria-required")).toBe("true");
+    expectConsentWording(CURRENT_WHATSAPP_CONSENT_VERSION, "en");
     await fillEditorial();
     expect(await submitForm()).toBeNull();
-    expect(document.getElementById("checkout-whatsapp-channel-error")?.textContent).toMatch(EN_ERR);
-    expect(document.activeElement).toBe(wa());
-    fireEvent.click(phone() as HTMLInputElement);
-    expect(await submitForm()).toMatchObject({ whatsappOptIn: false, whatsappConfirmationChannel: "phone" });
-    fireEvent.click(wa() as HTMLInputElement);
-    expect(await submitForm()).toMatchObject({
-      whatsappOptIn: true,
-      whatsappConfirmationChannel: "whatsapp",
-      whatsappConsentVersion: MANDATORY_CHOICE_CONSENT_VERSION,
-    });
+    expect(document.getElementById("checkout-whatsapp-opt-in-error")?.textContent).toMatch(EN_ERR);
+    expect(document.activeElement).toBe(box());
+    fireEvent.click(box() as HTMLInputElement);
+    expect(await submitForm()).toMatchObject({ whatsappOptIn: true, whatsappConsentVersion: CURRENT_WHATSAPP_CONSENT_VERSION, customerPhone: OTHER });
   });
 
   it("Arabic: inline error and server refusal are Arabic", async () => {
@@ -459,13 +420,13 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
       fireEvent.submit(formOf());
     });
     await waitFor(() => expect(createOrder).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(wa()).not.toBeNull());
+    await waitFor(() => expect(box()).not.toBeNull());
     expect(screen.getAllByText(AR_ERR).length).toBeGreaterThan(0);
-    expect(screen.queryByText(/Please choose/)).toBeNull();
+    expect(screen.queryByText(/Please tick/)).toBeNull();
     expect(await submitForm()).toBeNull();
-    await waitFor(() => expect(document.getElementById("checkout-whatsapp-channel-error")).not.toBeNull());
-    expect(document.getElementById("checkout-whatsapp-channel-error")?.textContent).toMatch(AR_ERR);
-    fireEvent.click(wa() as HTMLInputElement);
+    await waitFor(() => expect(document.getElementById("checkout-whatsapp-opt-in-error")).not.toBeNull());
+    expect(document.getElementById("checkout-whatsapp-opt-in-error")?.textContent).toMatch(AR_ERR);
+    fireEvent.click(box() as HTMLInputElement);
     expect(await submitForm()).toMatchObject({ whatsappOptIn: true, whatsappConsentLocale: "ar" });
   });
 
@@ -475,8 +436,7 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     render(tree());
     await fillEditorial();
     await waitFor(() => expect(optIn).toHaveBeenCalled());
-    expect(wa()).toBeNull();
-    expect(document.getElementById("checkout-whatsapp-opt-in")).toBeNull();
+    expect(box()).toBeNull();
     expect(await submitForm()).toMatchObject({ whatsappOptIn: false });
   });
 });

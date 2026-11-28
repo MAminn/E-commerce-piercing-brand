@@ -187,16 +187,16 @@ export default function WhatsAppConfirmationsPage() {
 
       {overview && overview.mode !== "off" && (
         <>
-          <div className='grid grid-cols-2 gap-3 md:grid-cols-6'>
+          <div className='grid grid-cols-2 gap-3 md:grid-cols-5'>
             <Stat label='Sent today' value={`${overview.sentToday} / ${overview.dailySendCap}`} />
             <Stat label='Awaiting reply' value={sum(overview.byState, ["queued", "sent", "delivered", "read", "reminder_sent"])} />
-            <Stat label='Call to confirm' value={overview.callToConfirm ?? 0} />
             <Stat label='Confirmed (30d)' value={overview.byState.confirmed ?? 0} />
             <Stat label='Modify / cancel (30d)' value={sum(overview.byState, ["modify_requested", "cancel_requested"])} />
             <Stat label='Needs action' value={Object.values(overview.openReview).reduce((a, b) => a + b, 0)} />
           </div>
 
-          <Card className={calls.length > 0 ? "border-amber-400" : undefined} data-testid='call-queue'>
+          {calls.length > 0 && (
+          <Card className='border-amber-400' data-testid='call-queue'>
             <CardHeader>
               <CardTitle>
                 Call to confirm {calls.length > 0 && <Badge className='ms-2 bg-amber-100 text-amber-900 hover:bg-amber-100'>{calls.length}</Badge>}
@@ -207,9 +207,7 @@ export default function WhatsAppConfirmationsPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className='overflow-x-auto'>
-              {calls.length === 0 ? (
-                <p className='text-sm text-muted-foreground'>No calls waiting.</p>
-              ) : (
+              {
                 <table className='w-full text-sm'>
                   <thead className='text-left text-muted-foreground'>
                     <tr>
@@ -273,9 +271,10 @@ export default function WhatsAppConfirmationsPage() {
                     ))}
                   </tbody>
                 </table>
-              )}
+              }
             </CardContent>
           </Card>
+          )}
 
           <Card>
             <CardHeader>

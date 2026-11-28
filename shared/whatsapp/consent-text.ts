@@ -139,15 +139,15 @@ export function whatsappConsentText(version: WhatsAppConsentVersion, locale: Con
 }
 
 /**
- * The server's refusal when a COD order that needs a confirmation-channel
- * choice arrives without one. Current checkout recognises it (by the English
- * part), shows the choice and replaces the text with its own translation. A
- * browser still running an older build shows the raw text next to its own
- * WhatsApp box, so the text carries both languages.
+ * The server's refusal when a COD order that must carry the WhatsApp tick
+ * arrives without it. Current checkout recognises it (by the English part),
+ * shows the box and replaces the text with its own translation. A browser
+ * still running an older build shows the raw text next to its own box, so
+ * the text carries both languages.
  */
 const CONSENT_REQUIRED_EN =
-  "Please choose how we should confirm your cash-on-delivery order: on WhatsApp or by phone call.";
-const CONSENT_REQUIRED_AR = "يرجى اختيار طريقة تأكيد طلبك بالدفع عند الاستلام: عبر واتساب أو بمكالمة هاتفية.";
+  "Please tick the box agreeing to receive your order confirmation on WhatsApp to place a cash-on-delivery order.";
+const CONSENT_REQUIRED_AR = "يرجى تحديد مربع الموافقة على استلام تأكيد طلبك عبر واتساب لإتمام الطلب بالدفع عند الاستلام.";
 export const WHATSAPP_CONSENT_REQUIRED_MESSAGE = `${CONSENT_REQUIRED_EN} — ${CONSENT_REQUIRED_AR}`;
 
 export function isWhatsAppConsentRequiredError(message: string | null | undefined): boolean {

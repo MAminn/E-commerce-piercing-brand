@@ -110,10 +110,12 @@ describe("dashboard — Call to confirm queue", () => {
     expect(within(row).queryByRole("button", { name: "Take" })).toBeNull();
   });
 
-  it("empty queue says so", async () => {
+  it("no task → no card at all (checkout offers no phone option)", async () => {
     callQueue.mockResolvedValue([]);
     render(<WhatsAppConfirmationsPage />);
-    expect(await screen.findByText("No calls waiting.")).toBeTruthy();
+    expect((await screen.findAllByText("Needs action")).length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("call-queue")).toBeNull();
+    expect(screen.queryByText("Call to confirm")).toBeNull();
   });
 
   it("tel: link keeps + and digits only", () => {

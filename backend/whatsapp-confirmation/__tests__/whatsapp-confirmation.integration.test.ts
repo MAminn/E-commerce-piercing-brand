@@ -1044,6 +1044,84 @@ describeIfDb("WhatsApp order confirmation (integration)", () => {
     }
   });
 
+  it("REQUIRED checkbox (switch on, release flow): no tick → refused, nothing written; tick → evidence (required), queued once, sent once; STOP still wins", async () => {
+    const { t } = await import("#root/shared/trpc/server");
+    const { createOrderProcedure } = await import("#root/backend/orders/create-order/trpc");
+    const { WHATSAPP_CONSENT_REQUIRED_MESSAGE, WHATSAPP_CONSENT_TEXTS } = await import("#root/shared/whatsapp/consent-text");
+    const caller = t
+      .router({ create: createOrderProcedure })
+      .createCaller({ db, clientSession: null, emailService: { sendEmail: async () => undefined }, ipAddress: "198.51.100.12", userAgent: "UA" } as never);
+    const saved = process.env.WHATSAPP_CHECKOUT_CONSENT_REQUIRED;
+    process.env.WHATSAPP_CHECKOUT_CONSENT_REQUIRED = "true";
+    cfgMod.setWhatsAppConfirmBootStatus({ requestedMode: "live", effectiveMode: "live", tablesReady: true, problems: [], checkedAt: new Date().toISOString() });
+    const placed: string[] = [];
+    const place = async (whatsappOptIn: boolean) => {
+      const email = `${TAG}req-${Date.now()}-${Math.random().toString(16).slice(2)}@wa.test`;
+      const res = (await caller.create({
+        customerName: "منى اختبار",
+        customerEmail: email,
+        customerPhone: OTHER_PHONE,
+        shippingAddress: "1 Fixture Street",
+        shippingCity: "Cairo",
+        shippingState: "Cairo",
+        shippingPostalCode: "11511",
+        shippingCountry: "Egypt",
+        items: [{ productId: seeded.productId, quantity: 1 }],
+        bundles: [],
+        paymentMethod: "cod",
+        whatsappOptIn,
+        whatsappConsentVersion: "optin-ar1",
+        whatsappConsentLocale: "ar",
+      } as never)) as { success: boolean; result?: { id: string }; error?: unknown };
+      if (res.success) {
+        placed.push(res.result?.id as string);
+        createdOrders.push(res.result?.id as string);
+      }
+      return { res, email };
+    };
+    try {
+      const refused = await place(false);
+      expect(refused.res).toEqual({ success: false, error: WHATSAPP_CONSENT_REQUIRED_MESSAGE });
+      expect(await db.select({ id: schema.order.id }).from(schema.order).where(eq(schema.order.customerEmail, refused.email))).toHaveLength(0);
+
+      const ok = await place(true);
+      const id = ok.res.result?.id as string;
+      const [ev] = await db.select().from(schema.waCheckoutConsent).where(eq(schema.waCheckoutConsent.orderId, id));
+      expect(ev).toMatchObject({ consentTextVersion: "optin-ar1", consentLocale: "ar", consentText: WHATSAPP_CONSENT_TEXTS["optin-ar1"].ar, required: true, mode: "live" });
+      expect(await conf(id)).toMatchObject({ state: "queued", consentSource: "checkout", consentTextVersion: "optin-ar1" });
+      expect(await db.select().from(schema.waOutbox).where(eq(schema.waOutbox.orderId, id))).toMatchObject([{ kind: "confirm", status: "pending" }]);
+      const f = okFetch();
+      await tick(f, "live");
+      await tick(f, "live");
+      expect(f).toHaveBeenCalledTimes(1);
+      expect((await conf(id))?.state).toBe("sent");
+
+      // STOP then a new required-checkbox order from the same number: accepted, never messaged, staff item.
+      const wamid = `wamid.REQSTOP${wamidSeq++}`;
+      const fresh = await store.recordInboundEvents(db, [
+        { kind: "message", eventKey: wamid, wamid, phoneNumberId: ENV.WHATSAPP_PHONE_NUMBER_ID, from: "201009990002", userId: null, contextId: null, messageType: "text", text: "STOP", raw: {} },
+      ]);
+      for (const e of fresh) await store.processInboundEvent(db, e, { mode: "live", config: config() });
+      const after = await place(true);
+      const afterId = after.res.result?.id as string;
+      expect(await conf(afterId)).toMatchObject({ state: "ineligible", ineligibleReason: "opted_out" });
+      const g = okFetch();
+      await tick(g, "live", new Date(Date.now() + 25 * HOUR));
+      await store.runScheduler(db, { mode: "live", config: config(), now: new Date(Date.now() + 25 * HOUR) });
+      await tick(g, "live", new Date(Date.now() + 25 * HOUR));
+      expect(g).not.toHaveBeenCalled();
+    } finally {
+      cfgMod.setWhatsAppConfirmBootStatus(null);
+      if (saved === undefined) Reflect.deleteProperty(process.env, "WHATSAPP_CHECKOUT_CONSENT_REQUIRED");
+      else process.env.WHATSAPP_CHECKOUT_CONSENT_REQUIRED = saved;
+      if (placed.length) {
+        await db.delete(schema.scheduledEmail).where(
+          inArray(schema.scheduledEmail.dedupeKey, placed.flatMap((x) => [`order_confirmation:${x}`, `order_admin_notification:${x}`])),
+        );
+      }
+    }
+  });
+
   it("Black Friday: a discounted COD order through the real order.create is queued exactly once, at the discounted total, only with the shopper's tick", async () => {
     const { t } = await import("#root/shared/trpc/server");
     const { createOrderProcedure } = await import("#root/backend/orders/create-order/trpc");
