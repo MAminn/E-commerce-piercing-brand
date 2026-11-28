@@ -60,6 +60,15 @@ describe("whatsappConfirmation superadmin-only procedures", () => {
     expect(await codeOf(c.simulateReply({ orderId: ORDER_ID, action: "confirm" }))).toBe("PRECONDITION_FAILED");
   });
 
+  it("callQueue (T2): staff permission like the rest of the queue — anonymous UNAUTHORIZED, user FORBIDDEN, admin passes the gate", async () => {
+    expect(await codeOf(caller(null).whatsappConfirmation.callQueue())).toBe("UNAUTHORIZED");
+    expect(await codeOf(caller("user").whatsappConfirmation.callQueue())).toBe("FORBIDDEN");
+    // Admin passes the role gate; the feature is off here, so it stops at assertOn.
+    expect(await codeOf(caller("admin").whatsappConfirmation.callQueue())).toBe("PRECONDITION_FAILED");
+    expect(await codeOf(caller("admin").whatsappConfirmation.resolveReview({ id: ORDER_ID, status: "done" }))).toBe("PRECONDITION_FAILED");
+    expect(await codeOf(caller("user").whatsappConfirmation.resolveReview({ id: ORDER_ID, status: "done" }))).toBe("FORBIDDEN");
+  });
+
   it("checkoutOptIn is public and reports off without a boot status", async () => {
     expect(await caller(null).whatsappConfirmation.checkoutOptIn()).toEqual({ enabled: false, required: false });
   });

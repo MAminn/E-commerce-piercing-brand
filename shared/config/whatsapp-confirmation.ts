@@ -46,6 +46,13 @@
  * deleted. Values under 30 are refused (treated as unset, boot warns), so a
  * typo cannot wipe recent evidence.
  *
+ * WHATSAPP_MESSAGE_RETENTION_DAYS — WhatsApp message logs (wa_inbound_event,
+ * wa_outbox, wa_order_confirmation) older than this many days are deleted by
+ * the scheduler, EXCEPT anything still needed: awaiting confirmations,
+ * pending / in-flight messages, unprocessed events, orders still pending, and
+ * orders with an open staff case. wa_opt_out (STOP) and wa_review_item are
+ * never deleted. UNSET (default) = nothing is ever deleted; under 30 refused.
+ *
  * Dependency-free on purpose (like abs-tracking.ts).
  */
 export type WhatsAppConfirmMode = "off" | "shadow" | "pilot" | "live";
@@ -91,6 +98,10 @@ export interface WhatsAppConfirmConfig {
   consentRetentionDays: number | null;
   /** The raw WHATSAPP_CONSENT_RETENTION_DAYS when it was set but refused. */
   consentRetentionRejected: string | null;
+  /** WHATSAPP_MESSAGE_RETENTION_DAYS; null = never delete message logs (default). */
+  messageRetentionDays: number | null;
+  /** The raw WHATSAPP_MESSAGE_RETENTION_DAYS when it was set but refused. */
+  messageRetentionRejected: string | null;
 }
 
 type Env = Record<string, string | undefined>;
@@ -140,6 +151,9 @@ export function parseConsentRetentionDays(raw: string | undefined): number | nul
 export function readWhatsAppConfirmConfig(env: Env = process.env): WhatsAppConfirmConfig {
   const retentionRaw = env.WHATSAPP_CONSENT_RETENTION_DAYS?.trim() || null;
   const consentRetentionDays = parseConsentRetentionDays(retentionRaw ?? undefined);
+  const messageRetentionRaw = env.WHATSAPP_MESSAGE_RETENTION_DAYS?.trim() || null;
+  // Same rule as consent evidence: whole days, at least 30.
+  const messageRetentionDays = parseConsentRetentionDays(messageRetentionRaw ?? undefined);
   return {
     requestedMode: parseWhatsAppConfirmMode(env.WHATSAPP_CONFIRM_MODE),
     graphApiVersion: str(env, "WHATSAPP_GRAPH_API_VERSION"),
@@ -158,6 +172,8 @@ export function readWhatsAppConfirmConfig(env: Env = process.env): WhatsAppConfi
     consentRequestDetails: parseConsentRequestDetails(env.WHATSAPP_CONSENT_REQUEST_DETAILS),
     consentRetentionDays,
     consentRetentionRejected: retentionRaw !== null && consentRetentionDays === null ? retentionRaw : null,
+    messageRetentionDays,
+    messageRetentionRejected: messageRetentionRaw !== null && messageRetentionDays === null ? messageRetentionRaw : null,
   };
 }
 

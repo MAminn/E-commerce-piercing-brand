@@ -17,7 +17,8 @@ for any other phone number id are ignored.
      order without one (nothing written).
    A ticked box / WhatsApp choice is stored as consent evidence in `wa_checkout_consent`, in
    the order's own transaction (`consent.ts`). A phone choice is never consent: the order
-   is listed `ineligible: phone_requested` with a staff "call to confirm" item.
+   is listed `ineligible: phone_requested` with a **Call to confirm** task (`call_to_confirm`).
+   An explicit phone choice always wins over a tick, whatever the switch (T3).
 1. Order committed (COD) → `queueWhatsAppConfirmation` (create-order service, after the
    order-email queue). Writes `wa_order_confirmation` + `wa_outbox` once
    (unique `order_id` / `dedupe_key`). Never throws, never calls Meta. If this step is
@@ -65,6 +66,23 @@ checkout replaces it with its own message (EN/AR) and shows the choice; an older
 shows the text next to its own box (a tick there is accepted and recorded as `checkout-v2`,
 `required` = true). **Turning the switch on needs owner approval** of the wording and the
 legal basis.
+
+**Consent wording is Arabic-primary** (T4; versions `optin-ar1` for the optional box,
+`choice-ar1` for the WhatsApp option; `shared/whatsapp/consent-text.ts`): Arabic checkout
+shows the Arabic text; English checkout shows the Arabic text (lang="ar", dir="rtl") and,
+labelled, its English translation — and records exactly that. Older versions (`checkout-v1..v3`)
+stay as recorded. All wording is PROPOSED pending legal approval.
+
+**Call to confirm queue** (T2): dashboard card at the top of WhatsApp Confirmations, oldest
+first — order number, customer, phone (tel: link), current order status, who took it.
+Outcome buttons (Confirmed by phone / No answer / Customer cancels) only close or annotate
+the task; staff change the order in Orders. One open task per order.
+
+**Message-log retention** (T1, `WHATSAPP_MESSAGE_RETENTION_DAYS`, unset by default = keep;
+≥ 30): the scheduler deletes old `wa_order_confirmation`, `wa_outbox` and `wa_inbound_event`
+rows (`retention.ts`, with a dry-run mode) but never anything still needed — awaiting
+confirmations, pending/in-flight outbox rows, unprocessed events, orders still pending,
+orders with an open staff case. `wa_opt_out` (STOP) and `wa_review_item` are never deleted.
 
 **Phone-confirmation fallback** — staff call to confirm (review queue / "Not sent") when:
 the shopper chose a phone call (`phone_requested`), did not opt in (`no_consent`, switch

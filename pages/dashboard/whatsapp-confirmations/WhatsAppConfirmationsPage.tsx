@@ -20,6 +20,7 @@ type Out = inferRouterOutputs<AppRouter>["whatsappConfirmation"];
 type Overview = Out["overview"];
 type Confirmation = Out["confirmations"][number];
 type ReviewItem = Out["reviewItems"][number];
+type CallTask = Out["callQueue"][number];
 
 const FILTERS = [
   ["awaiting", "Awaiting reply"],
@@ -42,7 +43,24 @@ export const REVIEW_LABELS: Record<string, string> = {
   no_reply_48h: "No reply 48h",
   late_reply: "Late reply",
   ineligible: "Confirm manually",
+  call_to_confirm: "Call to confirm",
 };
+
+/**
+ * Outcome buttons of the call queue. They only record what staff did on the
+ * task — none of them changes the order (staff change it in the Orders screen).
+ */
+export const CALL_OUTCOMES = [
+  { key: "confirmed", label: "Confirmed by phone", status: "done", note: "Confirmed by phone — set the order to Processing in Orders" },
+  { key: "no_answer", label: "No answer — try later", status: "in_progress", note: "No answer" },
+  { key: "cancel", label: "Customer cancels", status: "done", note: "Customer asked to cancel on the call — cancel it in Orders" },
+] as const;
+
+/** tel: link for an Egyptian number as stored on the order. */
+export function telHref(phone: string): string {
+  const d = phone.replace(/[^\d+]/g, "");
+  return `tel:${d}`;
+}
 
 export const STATE_LABELS: Record<string, string> = {
   queued: "Queued",
@@ -75,6 +93,7 @@ export default function WhatsAppConfirmationsPage() {
   const [filter, setFilter] = useState<Filter>("awaiting");
   const [rows, setRows] = useState<Confirmation[]>([]);
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
+  const [calls, setCalls] = useState<CallTask[]>([]);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
 
@@ -83,12 +102,14 @@ export default function WhatsAppConfirmationsPage() {
       const o = await trpc.whatsappConfirmation.overview.query();
       setOverview(o);
       if (o.mode === "off") return;
-      const [c, r] = await Promise.all([
+      const [c, r, q] = await Promise.all([
         trpc.whatsappConfirmation.confirmations.query({ filter }),
         trpc.whatsappConfirmation.reviewItems.query({ includeClosed: false }),
+        trpc.whatsappConfirmation.callQueue.query({ includeClosed: false }),
       ]);
       setRows(c);
       setReviews(r);
+      setCalls(q);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not load WhatsApp confirmations");
     }
@@ -98,10 +119,12 @@ export default function WhatsAppConfirmationsPage() {
     void load();
   }, [load]);
 
-  const resolve = async (id: string, status: "in_progress" | "done" | "dismissed") => {
+  const resolve = async (id: string, status: "in_progress" | "done" | "dismissed", presetNote?: string) => {
     setBusy(true);
     try {
-      await trpc.whatsappConfirmation.resolveReview.mutate({ id, status, note: notes[id] || null });
+      const typed = notes[id]?.trim();
+      const note = [presetNote, typed].filter(Boolean).join(" — ") || null;
+      await trpc.whatsappConfirmation.resolveReview.mutate({ id, status, note });
       toast.success(status === "in_progress" ? "Assigned to you" : "Closed");
       await load();
     } catch (err) {
@@ -164,13 +187,95 @@ export default function WhatsAppConfirmationsPage() {
 
       {overview && overview.mode !== "off" && (
         <>
-          <div className='grid grid-cols-2 gap-3 md:grid-cols-5'>
+          <div className='grid grid-cols-2 gap-3 md:grid-cols-6'>
             <Stat label='Sent today' value={`${overview.sentToday} / ${overview.dailySendCap}`} />
             <Stat label='Awaiting reply' value={sum(overview.byState, ["queued", "sent", "delivered", "read", "reminder_sent"])} />
+            <Stat label='Call to confirm' value={overview.callToConfirm ?? 0} />
             <Stat label='Confirmed (30d)' value={overview.byState.confirmed ?? 0} />
             <Stat label='Modify / cancel (30d)' value={sum(overview.byState, ["modify_requested", "cancel_requested"])} />
             <Stat label='Needs action' value={Object.values(overview.openReview).reduce((a, b) => a + b, 0)} />
           </div>
+
+          <Card className={calls.length > 0 ? "border-amber-400" : undefined} data-testid='call-queue'>
+            <CardHeader>
+              <CardTitle>
+                Call to confirm {calls.length > 0 && <Badge className='ms-2 bg-amber-100 text-amber-900 hover:bg-amber-100'>{calls.length}</Badge>}
+              </CardTitle>
+              <CardDescription>
+                Customers who chose a phone call at checkout (no WhatsApp). Call, then record the outcome here. Nothing here changes the
+                order: confirm or cancel it in the Orders screen.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className='overflow-x-auto'>
+              {calls.length === 0 ? (
+                <p className='text-sm text-muted-foreground'>No calls waiting.</p>
+              ) : (
+                <table className='w-full text-sm'>
+                  <thead className='text-left text-muted-foreground'>
+                    <tr>
+                      <th className='p-2'>Order</th>
+                      <th className='p-2'>Customer</th>
+                      <th className='p-2'>Phone</th>
+                      <th className='p-2'>Order status</th>
+                      <th className='p-2'>Waiting since</th>
+                      <th className='p-2'>Task</th>
+                      <th className='p-2'>Outcome</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {calls.map((t) => (
+                      <tr key={t.id} className='border-t align-top' data-testid='call-task'>
+                        <td className='p-2 font-medium'>{t.orderNumber ? `#${t.orderNumber}` : "—"}</td>
+                        <td className='p-2'>{t.customerName ?? "—"}</td>
+                        <td className='p-2'>
+                          {t.customerPhone ? (
+                            <a className='font-medium underline tabular-nums' href={telHref(t.customerPhone)} dir='ltr'>
+                              {t.customerPhone}
+                            </a>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td className='p-2'>
+                          <Badge variant='secondary'>{t.orderArchivedAt ? "archived" : (t.orderStatus ?? "—")}</Badge>
+                        </td>
+                        <td className='p-2'>{fmt(t.createdAt)}</td>
+                        <td className='p-2'>
+                          {t.status === "in_progress" ? `Taken by ${t.assignedTo ?? "staff"}` : "Open"}
+                          {t.note && <div className='text-xs text-muted-foreground'>{t.note}</div>}
+                        </td>
+                        <td className='p-2'>
+                          <Textarea
+                            rows={1}
+                            placeholder='Note (optional)'
+                            value={notes[t.id] ?? ""}
+                            onChange={(e) => setNotes((n) => ({ ...n, [t.id]: e.target.value }))}
+                          />
+                          <div className='mt-2 flex flex-wrap gap-2'>
+                            {t.status === "open" && (
+                              <Button size='sm' variant='outline' disabled={busy} onClick={() => resolve(t.id, "in_progress")}>
+                                Take
+                              </Button>
+                            )}
+                            {CALL_OUTCOMES.map((o) => (
+                              <Button
+                                key={o.key}
+                                size='sm'
+                                variant={o.key === "confirmed" ? "primary" : "outline"}
+                                disabled={busy}
+                                onClick={() => resolve(t.id, o.status, o.note)}>
+                                {o.label}
+                              </Button>
+                            ))}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </CardContent>
+          </Card>
 
           <Card>
             <CardHeader>

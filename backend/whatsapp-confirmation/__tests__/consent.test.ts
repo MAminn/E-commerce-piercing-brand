@@ -9,7 +9,10 @@ import {
 } from "#root/shared/config/whatsapp-confirmation";
 import {
   CONFIRMATION_CHOICE_TEXT,
+  CONFIRMATION_CHOICE_VERSION,
   CURRENT_WHATSAPP_CONSENT_VERSION,
+  ENGLISH_TRANSLATION_LABEL,
+  whatsappConsentDisplay,
   isWhatsAppConsentRequiredError,
   MANDATORY_CHOICE_CONSENT_VERSION,
   isWhatsAppConsentVersion,
@@ -72,9 +75,10 @@ describe("planCheckoutConsent", () => {
       evidence: {
         phoneRaw: OTHER,
         phoneE164: "201009990002",
-        consentTextVersion: "checkout-v2",
+        consentTextVersion: "optin-ar1",
         consentLocale: "en",
-        consentText: WHATSAPP_CONSENT_TEXTS["checkout-v2"].en,
+        // Arabic-primary: English checkout records the Arabic text AND the English translation shown.
+        consentText: `${WHATSAPP_CONSENT_TEXTS["optin-ar1"].ar}\n${ENGLISH_TRANSLATION_LABEL} ${WHATSAPP_CONSENT_TEXTS["optin-ar1"].en}`,
         required: true,
         mode: "live",
       },
@@ -83,7 +87,7 @@ describe("planCheckoutConsent", () => {
 
   it("the stored text is the server's, by version and language — never anything the client sends", () => {
     const ar = planCheckoutConsent({ ...base, mode: "live", whatsappOptIn: true, consentLocale: "ar" });
-    expect(ar.kind === "record" && ar.evidence.consentText).toBe(WHATSAPP_CONSENT_TEXTS["checkout-v2"].ar);
+    expect(ar.kind === "record" && ar.evidence.consentText).toBe(WHATSAPP_CONSENT_TEXTS["optin-ar1"].ar);
     // Unknown locale → English; unknown or missing version → the old optional box (what an old build showed).
     const odd = planCheckoutConsent({ ...base, mode: "live", whatsappOptIn: true, consentLocale: "fr", consentVersion: "<script>" });
     expect(odd.kind === "record" && odd.evidence).toMatchObject({ consentTextVersion: "checkout-v1", consentLocale: "en", consentText: WHATSAPP_CONSENT_TEXTS["checkout-v1"].en });
@@ -137,7 +141,7 @@ describe("rollout switch WHATSAPP_CHECKOUT_CONSENT_REQUIRED", () => {
       }
     }
     const r = planCheckoutConsent({ ...base, config: optionalCfg, mode: "live", whatsappOptIn: true });
-    expect(r.kind === "record" && r.evidence).toMatchObject({ required: false, consentTextVersion: "checkout-v2" });
+    expect(r.kind === "record" && r.evidence).toMatchObject({ required: false, consentTextVersion: "optin-ar1" });
   });
   it("switch off does not turn the confirmation system off (the mode alone decides that)", () => {
     const env = { WHATSAPP_CONFIRM_MODE: "live" };
@@ -204,28 +208,38 @@ describe("checkout-v3: required confirmation-channel choice (switch on)", () => 
     const legacy = planCheckoutConsent({ ...base, whatsappOptIn: true, consentVersion: "checkout-v2" });
     expect(legacy.kind === "record" && legacy.evidence).toMatchObject({ consentTextVersion: "checkout-v2", required: true });
   });
-  it("switch off: a channel, if sent, is ignored (optional box rules)", () => {
-    expect(planCheckoutConsent({ ...base, config: optionalCfg, whatsappOptIn: false, confirmationChannel: "phone" })).toEqual({ kind: "none" });
+  it("T3: phone ALWAYS wins and never creates WhatsApp consent — switch on or off, tick or not", () => {
+    for (const config of [cfg, optionalCfg]) {
+      for (const whatsappOptIn of [true, false]) {
+        for (const consentVersion of ["choice-ar1", "optin-ar1", "checkout-v2", undefined]) {
+          const r = planCheckoutConsent({ ...base, config, whatsappOptIn, confirmationChannel: "phone", consentVersion });
+          expect(r, `${config.checkoutConsent} tick=${whatsappOptIn} ${consentVersion}`).toEqual({ kind: "phone" });
+        }
+      }
+    }
+    // Not an order that would be messaged (card, landline, shadow/off, non-allow-listed pilot): no task, still no consent.
+    for (const extra of [{ paymentMethod: "paymob" }, { customerPhone: LANDLINE }, { mode: "shadow" as const }, { mode: "off" as const }, { mode: "pilot" as const }]) {
+      expect(planCheckoutConsent({ ...base, config: optionalCfg, whatsappOptIn: true, confirmationChannel: "phone", ...extra }), JSON.stringify(extra)).toEqual({ kind: "none" });
+    }
   });
   it("not required for this order (card, landline, shadow): phone channel ignored, nothing refused", () => {
     expect(planCheckoutConsent({ ...base, paymentMethod: "paymob", whatsappOptIn: false, confirmationChannel: "phone" })).toEqual({ kind: "none" });
     expect(planCheckoutConsent({ ...base, customerPhone: LANDLINE, whatsappOptIn: false })).toEqual({ kind: "none" });
     expect(planCheckoutConsent({ ...base, mode: "shadow", whatsappOptIn: false })).toEqual({ kind: "none" });
   });
-  it("the wording: the WhatsApp option is the v3 consent text; it names Percé, WhatsApp, the number, STOP; the phone option names no WhatsApp opt-in", () => {
+  it("the wording: the WhatsApp option is the Arabic-primary choice-ar1 text; it names Percé, WhatsApp, the number, how to stop; the phone option is no opt-in", () => {
+    const wa = WHATSAPP_CONSENT_TEXTS[CONFIRMATION_CHOICE_VERSION];
+    expect(wa.primary).toBe("ar");
+    expect(wa.ar).toMatch(/Percé.*واتساب.*رقم الهاتف أعلاه.*«إيقاف»/);
+    expect(wa.en).toMatch(/Percé.*WhatsApp.*phone number above.*“إيقاف” or STOP/);
     for (const loc of ["en", "ar"] as const) {
-      const c = CONFIRMATION_CHOICE_TEXT[loc];
-      expect(c.whatsapp).toBe(WHATSAPP_CONSENT_TEXTS["checkout-v3"][loc]);
-      expect(c.whatsapp).toMatch(/Percé/);
-      expect(c.notice).toMatch(/Percé/);
-      expect(c.phone).toMatch(/Percé/);
+      expect(CONFIRMATION_CHOICE_TEXT[loc].notice).toMatch(/Percé/);
+      expect(CONFIRMATION_CHOICE_TEXT[loc].phone).toMatch(/Percé/);
     }
-    expect(CONFIRMATION_CHOICE_TEXT.en.whatsapp).toMatch(/WhatsApp.*phone number above.*STOP/);
-    expect(CONFIRMATION_CHOICE_TEXT.ar.whatsapp).toMatch(/واتساب.*رقم الهاتف أعلاه.*إيقاف/);
     // The notice is information, not consent: it never says "I agree".
     expect(CONFIRMATION_CHOICE_TEXT.en.notice).not.toMatch(/agree|understand/i);
     expect(CONFIRMATION_CHOICE_TEXT.en.phone).toMatch(/No WhatsApp/);
-    expect(MANDATORY_CHOICE_CONSENT_VERSION).toBe("checkout-v3");
+    expect(MANDATORY_CHOICE_CONSENT_VERSION).toBe("choice-ar1");
   });
 });
 
@@ -237,12 +251,25 @@ describe("consent text", () => {
       expect(t.ar, v).toMatch(/واتساب/);
     }
     const cur = WHATSAPP_CONSENT_TEXTS[CURRENT_WHATSAPP_CONSENT_VERSION];
+    expect(CURRENT_WHATSAPP_CONSENT_VERSION).toBe("optin-ar1");
     expect(cur.en).toMatch(/Percé/);
     expect(cur.ar).toMatch(/Percé/);
     // It says how to stop, in words the webhook's opt-out parser understands.
     expect(cur.en).toMatch(/STOP/);
     expect(cur.ar).toMatch(/إيقاف/);
-    expect(whatsappConsentText("checkout-v2", "ar")).toBe(cur.ar);
+    expect(whatsappConsentText("checkout-v2", "ar")).toBe(WHATSAPP_CONSENT_TEXTS["checkout-v2"].ar);
+  });
+  it("T4 Arabic-primary: Arabic checkout shows and records Arabic only; English checkout shows and records Arabic + the labelled English translation", () => {
+    for (const v of ["optin-ar1", "choice-ar1"] as const) {
+      const t = WHATSAPP_CONSENT_TEXTS[v];
+      expect(whatsappConsentDisplay(v, "ar")).toEqual({ primary: t.ar, primaryLang: "ar", translation: null, translationLabel: null });
+      expect(whatsappConsentDisplay(v, "en")).toEqual({ primary: t.ar, primaryLang: "ar", translation: t.en, translationLabel: ENGLISH_TRANSLATION_LABEL });
+      expect(whatsappConsentText(v, "ar")).toBe(t.ar);
+      expect(whatsappConsentText(v, "en")).toBe(`${t.ar}\n${ENGLISH_TRANSLATION_LABEL} ${t.en}`);
+    }
+    // Older versions stay single-language, exactly as recorded at the time.
+    expect(whatsappConsentDisplay("checkout-v2", "en")).toEqual({ primary: WHATSAPP_CONSENT_TEXTS["checkout-v2"].en, primaryLang: "en", translation: null, translationLabel: null });
+    expect(ENGLISH_TRANSLATION_LABEL).toMatch(/Arabic text above is the primary wording/);
   });
   it("rejects prototype keys and junk as versions", () => {
     for (const v of ["toString", "__proto__", "", null, 2, "checkout-v4"]) expect(isWhatsAppConsentVersion(v), String(v)).toBe(false);

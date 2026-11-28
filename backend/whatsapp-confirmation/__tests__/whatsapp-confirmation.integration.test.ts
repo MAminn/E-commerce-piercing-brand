@@ -796,7 +796,7 @@ describeIfDb("WhatsApp order confirmation (integration)", () => {
       expect(await conf(phoneId)).toMatchObject({ state: "ineligible", ineligibleReason: "phone_requested", consentSource: null, consentAt: null });
       expect(await evidence(phoneId)).toBeUndefined();
       expect(await outbox(phoneId)).toHaveLength(0);
-      expect((await reviews(phoneId)).map((r) => [r.type, r.detail])).toEqual([["ineligible", expect.stringMatching(/phone call to confirm.*call to confirm/i)]]);
+      expect((await reviews(phoneId)).map((r) => [r.type, r.detail])).toEqual([["call_to_confirm", expect.stringMatching(/^Call to confirm — the customer chose a phone call/)]]);
       // Contradictory (tick + phone): phone wins, still no WhatsApp.
       const both = await place({ whatsappOptIn: true, whatsappConfirmationChannel: "phone" });
       expect(await conf(both.result?.id as string)).toMatchObject({ ineligibleReason: "phone_requested" });
@@ -847,6 +847,198 @@ describeIfDb("WhatsApp order confirmation (integration)", () => {
       if (placedIds.length) {
         await db.delete(schema.scheduledEmail).where(
           inArray(schema.scheduledEmail.dedupeKey, placedIds.flatMap((x) => [`order_confirmation:${x}`, `order_admin_notification:${x}`])),
+        );
+      }
+    }
+  });
+
+  // ─── T1: message-log retention ─────────────────────────────────────────────
+
+  it("T1 retention: disabled unless configured; dry run first; deletes only old, finished, unprotected rows", async () => {
+    const { purgeExpiredMessageLogs } = await import("../retention");
+    const now = new Date();
+    const DAY = 86_400_000;
+    const old = new Date(now.getTime() - 400 * DAY);
+    const recent = new Date(now.getTime() - 5 * DAY);
+    const backdate = async (orderId: string, at: Date) => {
+      await db.execute(sql`UPDATE wa_order_confirmation SET created_at = ${at.toISOString()}::timestamptz, updated_at = ${at.toISOString()}::timestamptz WHERE order_id = ${orderId}::uuid`);
+      await db.execute(sql`UPDATE wa_outbox SET created_at = ${at.toISOString()}::timestamptz, updated_at = ${at.toISOString()}::timestamptz WHERE order_id = ${orderId}::uuid`);
+    };
+    const event = async (key: string, orderId: string | null, at: Date, processed: boolean) =>
+      db.insert(schema.waInboundEvent).values({
+        eventKey: key, kind: "status", payload: {}, orderId, receivedAt: at, processedAt: processed ? at : null, result: processed ? "status:read" : null,
+      });
+
+    // A. Old, finished (confirmed on WhatsApp; order now processing): deletable.
+    const a = await createOrder();
+    await enqueue(a.id);
+    await tick(okFetch(), "pilot");
+    await press(a.id, "confirm");
+    expect((await orderRow(a.id))?.status).toBe("processing");
+    await backdate(a.id, old);
+    await event(`T1-a-${a.id}`, a.id, old, true);
+    // B. Old but still awaiting a reply (sent): protected.
+    const b = await createOrder({ status: "processing" });
+    await enqueue(b.id); // not_pending → ineligible…
+    await db.execute(sql`UPDATE wa_order_confirmation SET state = 'sent' WHERE order_id = ${b.id}::uuid`); // …forced to an awaiting state
+    await backdate(b.id, old);
+    // C. Old, finished, but an OPEN staff case: protected.
+    const c = await createOrder({ status: "processing" });
+    await enqueue(c.id);
+    await store.openReviewItem(db, { orderId: c.id, type: "modify", detail: "open case" });
+    await backdate(c.id, old);
+    // D. Old, finished, but the ORDER is still pending: protected.
+    const d = await createOrder();
+    await enqueue(d.id, "shadow");
+    await backdate(d.id, old);
+    // E. Old outbox row still PENDING (not yet sent): protected.
+    const e = await createOrder({ status: "processing" });
+    await enqueue(e.id);
+    await db.insert(schema.waOutbox).values({ orderId: e.id, kind: "confirm", dedupeKey: `wa:confirm:${e.id}`, mode: "pilot", status: "pending", payload: {}, nextAttemptAt: old });
+    await backdate(e.id, old);
+    // F. Recent and finished: kept (younger than the period).
+    const f = await createOrder({ status: "processing" });
+    await enqueue(f.id);
+    await backdate(f.id, recent);
+    // G. Old UNPROCESSED inbound event: kept. H. Old processed event, no order: deletable.
+    await event("T1-g", null, old, false);
+    await event("T1-h", null, old, true);
+    // STOP enforcement data is never touched.
+    await db.insert(schema.waOptOut).values({ phoneE164: "201009990009", source: "inbound_text" });
+    await db.execute(sql`UPDATE wa_opt_out SET created_at = ${old.toISOString()}::timestamptz`);
+    const openReviewsBefore = (await db.select().from(schema.waReviewItem)).length;
+
+    const confRows = async () => (await db.select({ o: schema.waOrderConfirmation.orderId }).from(schema.waOrderConfirmation)).map((r) => r.o);
+    const before = (await confRows()).length;
+
+    // Unset (default): nothing, and the scheduler reports nothing.
+    expect(await purgeExpiredMessageLogs(db, { retentionDays: null, now })).toEqual({ confirmations: 0, outbox: 0, inboundEvents: 0 });
+    expect((await store.runScheduler(db, { mode: "pilot", config: config(), now })).messagesPurged).toBe(0);
+    // A refused value (< 30) is treated as unset.
+    expect(cfgMod.readWhatsAppConfirmConfig({ ...ENV, WHATSAPP_MESSAGE_RETENTION_DAYS: "10" })).toMatchObject({ messageRetentionDays: null, messageRetentionRejected: "10" });
+    expect((await confRows()).length).toBe(before);
+
+    // Dry run with 365 days: A's confirmation + its outbox row + 2 processed events (A, H); deletes nothing.
+    const dry = await purgeExpiredMessageLogs(db, { retentionDays: 365, now, dryRun: true });
+    expect(dry).toEqual({ confirmations: 1, outbox: 1, inboundEvents: 2 });
+    expect((await confRows()).length).toBe(before);
+
+    // Configured: the scheduler deletes exactly that.
+    const cfg365 = cfgMod.readWhatsAppConfirmConfig({ ...ENV, WHATSAPP_MESSAGE_RETENTION_DAYS: "365" });
+    expect((await store.runScheduler(db, { mode: "pilot", config: cfg365, now })).messagesPurged).toBe(4);
+    const left = await confRows();
+    expect(left).not.toContain(a.id);
+    for (const kept of [b.id, c.id, d.id, e.id, f.id]) expect(left, kept).toContain(kept);
+    expect(await db.select().from(schema.waOutbox).where(eq(schema.waOutbox.orderId, a.id))).toHaveLength(0);
+    expect(await db.select().from(schema.waOutbox).where(eq(schema.waOutbox.orderId, e.id))).toMatchObject([{ status: "pending" }]);
+    const keys = (await db.select({ k: schema.waInboundEvent.eventKey }).from(schema.waInboundEvent)).map((r) => r.k);
+    expect(keys).toContain("T1-g");
+    expect(keys).not.toContain("T1-h");
+    expect(keys).not.toContain(`T1-a-${a.id}`);
+    // Opt-outs and staff cases untouched; the order itself untouched.
+    expect(await db.select().from(schema.waOptOut).where(eq(schema.waOptOut.phoneE164, "201009990009"))).toHaveLength(1);
+    expect((await db.select().from(schema.waReviewItem)).length).toBe(openReviewsBefore);
+    expect((await orderRow(a.id))?.status).toBe("processing");
+    // Running again deletes nothing more.
+    expect(await purgeExpiredMessageLogs(db, { retentionDays: 365, now })).toEqual({ confirmations: 0, outbox: 0, inboundEvents: 0 });
+  });
+
+  // ─── T2: the "Call to confirm" queue ───────────────────────────────────────
+
+  it("T2 call queue: phone orders become one 'Call to confirm' task with customer, order number, phone and status; staff resolve it without the order changing", async () => {
+    const queries = await import("../queries");
+    const o = await createOrder({ phone: OTHER_PHONE });
+    expect(await store.enqueueConfirmation(db, { orderId: o.id, whatsappOptIn: false, confirmationChannel: "phone", mode: "live", config: config() })).toEqual({
+      outcome: "ineligible",
+      reason: "phone_requested",
+    });
+    // Duplicates: a second enqueue and a second open attempt add nothing.
+    expect((await store.enqueueConfirmation(db, { orderId: o.id, whatsappOptIn: false, confirmationChannel: "phone", mode: "live", config: config() })).outcome).toBe("exists");
+    await store.openReviewItem(db, { orderId: o.id, type: "call_to_confirm", detail: "again" });
+
+    const queue = await queries.listCallQueue(db);
+    const mine = queue.filter((t) => t.orderId === o.id);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ status: "open", orderNumber: o.orderNumber, customerName: "منى اختبار", customerPhone: OTHER_PHONE, orderStatus: "pending" });
+    // It is NOT duplicated in the general "Needs action" list.
+    expect((await queries.listReviewItems(db)).some((r) => r.orderId === o.id)).toBe(false);
+    // The overview counts it separately.
+    expect(await queries.getOverview(db)).toMatchObject({ callToConfirm: 1 });
+
+    // Staff: take ("No answer"), then done ("Confirmed by phone") — the order stays pending (staff change it in Orders).
+    const id = mine[0]?.id as string;
+    expect(await queries.resolveReviewItem(db, { id, status: "in_progress", note: "No answer", actor: "staff@test" })).toEqual({ updated: 1 });
+    expect((await queries.listCallQueue(db)).find((t) => t.id === id)).toMatchObject({ status: "in_progress", assignedTo: "staff@test", note: "No answer" });
+    expect(await queries.resolveReviewItem(db, { id, status: "done", note: "Confirmed by phone", actor: "staff@test" })).toEqual({ updated: 1 });
+    expect((await queries.listCallQueue(db)).some((t) => t.id === id)).toBe(false);
+    expect((await queries.listCallQueue(db, true)).find((t) => t.id === id)).toMatchObject({ status: "done", resolvedBy: "staff@test" });
+    expect((await orderRow(o.id))?.status).toBe("pending");
+    expect(await statusLogs(o.id)).toHaveLength(0);
+    // A closed task cannot be re-closed; after closing, a NEW task may open (e.g. a later phone request).
+    expect(await queries.resolveReviewItem(db, { id, status: "done", note: null, actor: "x" })).toEqual({ updated: 0 });
+    expect(await queries.getOverview(db)).toMatchObject({ callToConfirm: 0 });
+    // Never messaged.
+    const f = okFetch();
+    await tick(f, "live");
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  // ─── T3 + T4 through the real order.create ─────────────────────────────────
+
+  it("T3: phone wins over a tick with the switch OFF too (no consent, call task); T4: English checkout records the Arabic primary text + English translation", async () => {
+    const { t } = await import("#root/shared/trpc/server");
+    const { createOrderProcedure } = await import("#root/backend/orders/create-order/trpc");
+    const { WHATSAPP_CONSENT_TEXTS, ENGLISH_TRANSLATION_LABEL } = await import("#root/shared/whatsapp/consent-text");
+    const caller = t
+      .router({ create: createOrderProcedure })
+      .createCaller({ db, clientSession: null, emailService: { sendEmail: async () => undefined }, ipAddress: "198.51.100.11", userAgent: "UA" } as never);
+    const saved = process.env.WHATSAPP_CHECKOUT_CONSENT_REQUIRED;
+    Reflect.deleteProperty(process.env, "WHATSAPP_CHECKOUT_CONSENT_REQUIRED"); // switch OFF
+    cfgMod.setWhatsAppConfirmBootStatus({ requestedMode: "live", effectiveMode: "live", tablesReady: true, problems: [], checkedAt: new Date().toISOString() });
+    const placed: string[] = [];
+    const place = async (extra: Record<string, unknown>) => {
+      const res = (await caller.create({
+        customerName: "منى اختبار",
+        customerEmail: `${TAG}t34-${Date.now()}-${Math.random().toString(16).slice(2)}@wa.test`,
+        customerPhone: OTHER_PHONE,
+        shippingAddress: "1 Fixture Street",
+        shippingCity: "Cairo",
+        shippingState: "Cairo",
+        shippingPostalCode: "11511",
+        shippingCountry: "Egypt",
+        items: [{ productId: seeded.productId, quantity: 1 }],
+        bundles: [],
+        paymentMethod: "cod",
+        ...extra,
+      } as never)) as { success: boolean; result?: { id: string } };
+      expect(res.success).toBe(true);
+      placed.push(res.result?.id as string);
+      createdOrders.push(res.result?.id as string);
+      return res.result?.id as string;
+    };
+    const evidence = async (id: string) => (await db.select().from(schema.waCheckoutConsent).where(eq(schema.waCheckoutConsent.orderId, id)))[0];
+    try {
+      // T3: tick + phone, switch OFF → phone wins: no consent, no message, a call task.
+      const conflict = await place({ whatsappOptIn: true, whatsappConfirmationChannel: "phone", whatsappConsentVersion: "optin-ar1", whatsappConsentLocale: "en" });
+      expect(await evidence(conflict)).toBeUndefined();
+      expect(await conf(conflict)).toMatchObject({ state: "ineligible", ineligibleReason: "phone_requested", consentSource: null, consentAt: null, consentTextVersion: null });
+      expect(await db.select().from(schema.waOutbox).where(eq(schema.waOutbox.orderId, conflict))).toHaveLength(0);
+      expect((await reviews(conflict)).map((r) => r.type)).toEqual(["call_to_confirm"]);
+
+      // T4: optional box ticked on ENGLISH checkout → Arabic primary + English translation recorded.
+      const en = await place({ whatsappOptIn: true, whatsappConsentVersion: "optin-ar1", whatsappConsentLocale: "en" });
+      const t1 = WHATSAPP_CONSENT_TEXTS["optin-ar1"];
+      expect(await evidence(en)).toMatchObject({ consentTextVersion: "optin-ar1", consentLocale: "en", consentText: `${t1.ar}\n${ENGLISH_TRANSLATION_LABEL} ${t1.en}` });
+      // …and on ARABIC checkout → the Arabic text only.
+      const ar = await place({ whatsappOptIn: true, whatsappConsentVersion: "optin-ar1", whatsappConsentLocale: "ar" });
+      expect(await evidence(ar)).toMatchObject({ consentLocale: "ar", consentText: t1.ar });
+      expect(await conf(en)).toMatchObject({ state: "queued", consentTextVersion: "optin-ar1" });
+    } finally {
+      cfgMod.setWhatsAppConfirmBootStatus(null);
+      if (saved !== undefined) process.env.WHATSAPP_CHECKOUT_CONSENT_REQUIRED = saved;
+      if (placed.length) {
+        await db.delete(schema.scheduledEmail).where(
+          inArray(schema.scheduledEmail.dedupeKey, placed.flatMap((x) => [`order_confirmation:${x}`, `order_admin_notification:${x}`])),
         );
       }
     }

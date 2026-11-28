@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { CONFIRMATION_CHOICE_TEXT, CURRENT_WHATSAPP_CONSENT_VERSION, whatsappConsentText } from "#root/shared/whatsapp/consent-text";
+import { CONFIRMATION_CHOICE_TEXT, CONFIRMATION_CHOICE_VERSION, CURRENT_WHATSAPP_CONSENT_VERSION } from "#root/shared/whatsapp/consent-text";
+import { WhatsAppConsentWording } from "#root/components/checkout/WhatsAppConsentWording";
 import { Button } from "#root/components/ui/button";
 import { Input } from "#root/components/ui/input";
 import { GovernorateSelect } from "#root/components/checkout/GovernorateSelect";
@@ -474,7 +475,7 @@ export function CheckoutPageEditorialTemplate({
                                   setWhatsAppConsentError(null);
                                 }}
                               />
-                              <span>{CONFIRMATION_CHOICE_TEXT[locale === "ar" ? "ar" : "en"].whatsapp}</span>
+                              <WhatsAppConsentWording version={CONFIRMATION_CHOICE_VERSION} locale={locale} />
                             </label>
                             <label htmlFor='checkout-whatsapp-channel-phone' className='mt-2 flex cursor-pointer items-start gap-2 text-sm leading-snug'>
                               <input
@@ -511,7 +512,7 @@ export function CheckoutPageEditorialTemplate({
                               checked={formValues.whatsappOptIn === "true"}
                               onChange={(e) => updateField("whatsappOptIn", e.target.checked ? "true" : "")}
                             />
-                            <span>{whatsappConsentText(CURRENT_WHATSAPP_CONSENT_VERSION, locale)}</span>
+                            <WhatsAppConsentWording version={CURRENT_WHATSAPP_CONSENT_VERSION} locale={locale} />
                           </label>
                           )}
                         </div>

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { CONFIRMATION_CHOICE_TEXT, MANDATORY_CHOICE_CONSENT_VERSION } from "#root/shared/whatsapp/consent-text";
+import { CONFIRMATION_CHOICE_TEXT, CONFIRMATION_CHOICE_VERSION, MANDATORY_CHOICE_CONSENT_VERSION, WHATSAPP_CONSENT_TEXTS } from "#root/shared/whatsapp/consent-text";
 
 /**
  * Black Friday pricing and the WhatsApp acknowledgment together, on the REAL
@@ -150,7 +150,7 @@ describe("checkout — Black Friday sale line + WhatsApp acknowledgment", () => 
     await fill();
     await expectSaleLine();
     await waitFor(() => expect(waRadio()).not.toBeNull());
-    expect(screen.getByText(CONFIRMATION_CHOICE_TEXT.ar.whatsapp)).toBeTruthy();
+    expect(screen.getByText(WHATSAPP_CONSENT_TEXTS[CONFIRMATION_CHOICE_VERSION].ar)).toBeTruthy();
     expect(screen.getByText(CONFIRMATION_CHOICE_TEXT.ar.phone)).toBeTruthy();
     await waitFor(() => expect(placeButton().disabled).toBe(false));
     expect(await press()).toBeNull();

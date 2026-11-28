@@ -20,6 +20,7 @@ import { isOptOutText, type ParsedEvent } from "./webhook-parse";
 import { CONSENT_SOURCE_CHECKOUT, CONSENT_SOURCE_SHADOW_NOT_ASKED, hasCheckoutConsent, maySendTo } from "./eligibility";
 import { isOptedOut, recordOptOut } from "./opt-out";
 import { purgeExpiredConsentEvidence } from "./consent";
+import { purgeExpiredMessageLogs } from "./retention";
 import { CONSENT_TEXT_VERSION, WA_AWAITING_STATES, WA_STATUS_NOTE_PREFIX, type WaReviewType, type WaState } from "./types";
 
 /**
@@ -122,7 +123,8 @@ export async function enqueueConfirmation(db: DatabaseClient, input: EnqueueInpu
   // so it needs no consent (see eligibility.ts). The allow-list decides who
   // MAY be messaged; it never counts as consent.
   const realRecipient = maySendTo(mode, input.config, phone);
-  const consented = input.whatsappOptIn === true || evidence !== undefined;
+  // A phone request is never consent, even if a tick or evidence came with it (T3).
+  const consented = input.confirmationChannel !== "phone" && (input.whatsappOptIn === true || evidence !== undefined);
   let ineligible: string | null = null;
   if (o.paymentMethod !== "cod") ineligible = "not_cod";
   else if (o.status !== "pending") ineligible = "not_pending";
@@ -168,10 +170,11 @@ export async function enqueueConfirmation(db: DatabaseClient, input: EnqueueInpu
       // actually asked for WhatsApp (ticked the box) and will not get it; a
       // shadow record made without asking is just listed.
       if (ineligible === "phone_requested") {
+        // The call queue (T2). One open task per order (unique open index).
         await openReviewItem(tx, {
           orderId: o.id,
-          type: "ineligible",
-          detail: `${mode === "shadow" ? "[SHADOW] " : ""}Customer chose a phone call to confirm (no WhatsApp) — call to confirm`,
+          type: "call_to_confirm",
+          detail: `${mode === "shadow" ? "[SHADOW] " : ""}Call to confirm — the customer chose a phone call (no WhatsApp)`,
         });
       } else if (consented && (ineligible === "invalid_phone" || ineligible === "opted_out")) {
         await openReviewItem(tx, {
@@ -467,6 +470,8 @@ export interface ScheduleReport {
   backfilled: number;
   /** Consent evidence rows deleted (only with WHATSAPP_CONSENT_RETENTION_DAYS set). */
   consentPurged: number;
+  /** Message-log rows deleted (only with WHATSAPP_MESSAGE_RETENTION_DAYS set). */
+  messagesPurged: number;
 }
 
 /** Evidence older than this with no confirmation row is backfilled... */
@@ -476,7 +481,7 @@ const BACKFILL_MAX_AGE_MS = 24 * 3_600_000;
 
 export async function runScheduler(db: DatabaseClient, ctx: InboundContext): Promise<ScheduleReport> {
   const now = ctx.now ?? new Date();
-  const report: ScheduleReport = { superseded: 0, reminders: 0, followUps: 0, backfilled: 0, consentPurged: 0 };
+  const report: ScheduleReport = { superseded: 0, reminders: 0, followUps: 0, backfilled: 0, consentPurged: 0, messagesPurged: 0 };
   const mode = await runtimeMode(db, ctx.mode);
 
   // 0. Every consented order gets its confirmation: an order whose
@@ -591,6 +596,14 @@ export async function runScheduler(db: DatabaseClient, ctx: InboundContext): Pro
   //    deleted until an approved period is configured.
   if (ctx.config.consentRetentionDays !== null) {
     report.consentPurged = (await purgeExpiredConsentEvidence(db, { retentionDays: ctx.config.consentRetentionDays, now })).deleted;
+  }
+
+  // 5. WhatsApp message logs past their retention period (T1). Only when
+  //    WHATSAPP_MESSAGE_RETENTION_DAYS is set (unset by default); never
+  //    anything still needed (see retention.ts).
+  if (ctx.config.messageRetentionDays !== null) {
+    const r = await purgeExpiredMessageLogs(db, { retentionDays: ctx.config.messageRetentionDays, now });
+    report.messagesPurged = r.confirmations + r.outbox + r.inboundEvents;
   }
   return report;
 }

@@ -20,10 +20,13 @@ const FILTER_STATES: Record<Exclude<ConfirmationFilter, "all">, string[]> = {
   shadow: ["shadow"],
 };
 
+/** Review type of the dedicated "Call to confirm" queue (phone chosen at checkout). */
+export const CALL_TO_CONFIRM = "call_to_confirm";
+
 export async function getOverview(db: DatabaseClient | null) {
   const boot = getWhatsAppConfirmBootStatus();
   const base = { mode: effectiveWhatsAppConfirmMode(), requestedMode: boot?.requestedMode ?? "off", problems: boot?.problems ?? [] };
-  if (!db) return { ...base, paused: false, dailySendCap: 0, sentToday: 0, byState: {} as Record<string, number>, openReview: {} as Record<string, number> };
+  if (!db) return { ...base, paused: false, dailySendCap: 0, sentToday: 0, byState: {} as Record<string, number>, openReview: {} as Record<string, number>, callToConfirm: 0 };
   const [settings] = await db.select().from(waSettings).where(eq(waSettings.id, 1));
   const byState = await db
     .select({ state: waOrderConfirmation.state, n: sql<number>`count(*)::int` })
@@ -41,7 +44,9 @@ export async function getOverview(db: DatabaseClient | null) {
     dailySendCap: settings?.dailySendCap ?? 200,
     sentToday: await sentToday(db),
     byState: Object.fromEntries(byState.map((r) => [r.state, r.n])),
-    openReview: Object.fromEntries(open.map((r) => [r.type, r.n])),
+    // The call queue has its own count and card; "Needs action" is everything else.
+    openReview: Object.fromEntries(open.filter((r) => r.type !== CALL_TO_CONFIRM).map((r) => [r.type, r.n])),
+    callToConfirm: open.find((r) => r.type === CALL_TO_CONFIRM)?.n ?? 0,
   };
 }
 
@@ -80,6 +85,44 @@ export async function listConfirmations(db: DatabaseClient, filter: Confirmation
   return rows;
 }
 
+/**
+ * The "Call to confirm" queue: orders whose customer chose a phone call at
+ * checkout. Customer, order number, the full phone number (staff must call),
+ * the order's CURRENT status and the task's state. Read-only; staff close a
+ * task with resolveReviewItem, which never changes the order.
+ */
+export async function listCallQueue(db: DatabaseClient, includeClosed = false, limit = 200) {
+  return await db
+    .select({
+      id: waReviewItem.id,
+      orderId: waReviewItem.orderId,
+      status: waReviewItem.status,
+      assignedTo: waReviewItem.assignedTo,
+      note: waReviewItem.note,
+      createdAt: waReviewItem.createdAt,
+      resolvedAt: waReviewItem.resolvedAt,
+      resolvedBy: waReviewItem.resolvedBy,
+      orderNumber: order.orderNumber,
+      customerName: order.customerName,
+      customerPhone: order.customerPhone,
+      orderStatus: order.status,
+      orderArchivedAt: order.archivedAt,
+      total: order.total,
+      orderCreatedAt: order.createdAt,
+    })
+    .from(waReviewItem)
+    .leftJoin(order, eq(order.id, waReviewItem.orderId))
+    .where(
+      and(
+        eq(waReviewItem.type, CALL_TO_CONFIRM),
+        includeClosed ? undefined : inArray(waReviewItem.status, ["open", "in_progress"]),
+      ),
+    )
+    // Oldest first: the customer who has waited longest is called first.
+    .orderBy(waReviewItem.createdAt)
+    .limit(Math.min(Math.max(limit, 1), 500));
+}
+
 export async function listReviewItems(db: DatabaseClient, includeClosed = false, limit = 200) {
   return await db
     .select({
@@ -102,7 +145,13 @@ export async function listReviewItems(db: DatabaseClient, includeClosed = false,
     })
     .from(waReviewItem)
     .leftJoin(order, eq(order.id, waReviewItem.orderId))
-    .where(includeClosed ? undefined : inArray(waReviewItem.status, ["open", "in_progress"]))
+    .where(
+      and(
+        // Call-to-confirm tasks live in their own queue (listCallQueue).
+        sql`${waReviewItem.type} <> ${CALL_TO_CONFIRM}`,
+        includeClosed ? undefined : inArray(waReviewItem.status, ["open", "in_progress"]),
+      ),
+    )
     .orderBy(desc(waReviewItem.createdAt))
     .limit(Math.min(Math.max(limit, 1), 500));
 }

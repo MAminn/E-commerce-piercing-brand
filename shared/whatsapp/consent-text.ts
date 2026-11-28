@@ -2,14 +2,19 @@
  * The exact words of the WhatsApp acknowledgment at checkout, one entry per
  * version. Checkout renders the CURRENT version from here, and the server
  * stores the text of the version the shopper's browser reports. So the
- * consent evidence (wa_checkout_consent.consent_text) is word-for-word the
- * sentence the shopper ticked, and never text sent by the client.
+ * consent evidence (wa_checkout_consent.consent_text) is word-for-word what
+ * the shopper saw next to the box / option, and never text sent by the client.
+ *
+ * Arabic-primary versions (`primary: "ar"`, T4): the Arabic text is the
+ * primary wording. Arabic checkout shows it alone; English checkout shows the
+ * Arabic text AND, labelled, its English translation — and records both.
  *
  * Never edit a published version in place. A wording change is a new
  * version: add it, point CURRENT at it, and leave the old entries alone,
  * because orders placed under them reference them.
  */
 export type ConsentLocale = "en" | "ar";
+type ConsentEntry = { en: string; ar: string; primary?: "ar" };
 
 export const WHATSAPP_CONSENT_TEXTS = {
   /** The optional "opt-in" box (Nov 2026, before checkout-v2). */
@@ -25,19 +30,33 @@ export const WHATSAPP_CONSENT_TEXTS = {
     en: "I agree that Percé will send my order confirmation and order-related updates by WhatsApp to the phone number above. Reply STOP at any time to stop these messages.",
     ar: "أوافق على أن ترسل Percé تأكيد طلبي والتحديثات الخاصة به عبر واتساب إلى رقم الهاتف أعلاه. يمكنك إيقاف هذه الرسائل في أي وقت بالرد بكلمة «إيقاف».",
   },
-  /**
-   * PROPOSED (pending legal review): the WhatsApp option of the REQUIRED
-   * confirmation-channel choice (WHATSAPP_CHECKOUT_CONSENT_REQUIRED=true).
-   * Choosing it is the shopper's explicit WhatsApp opt-in (Meta: names the
-   * business, the channel, the number and the messages; says how to stop).
-   * The alternative is a phone call, so the opt-in is never a condition of
-   * buying. See CONFIRMATION_CHOICE_TEXT for the rest of that block.
-   */
+  /** First proposal of the choice's WhatsApp option (superseded by choice-ar1; never deployed). */
   "checkout-v3": {
     en: "On WhatsApp — I agree to receive messages from Percé on WhatsApp at the phone number above about this order: its confirmation and order updates. Reply STOP at any time to stop them.",
     ar: "عبر واتساب — أوافق على استلام رسائل من Percé عبر واتساب على رقم الهاتف أعلاه بخصوص هذا الطلب: تأكيده وتحديثاته. يمكنني إيقافها في أي وقت بالرد بكلمة «إيقاف».",
   },
-} as const satisfies Record<string, Record<ConsentLocale, string>>;
+  /**
+   * PROPOSED (pending legal review), Arabic-primary: the OPTIONAL opt-in
+   * checkbox (WHATSAPP_CHECKOUT_CONSENT_REQUIRED off).
+   */
+  "optin-ar1": {
+    primary: "ar",
+    ar: "أوافق على أن ترسل لي Percé رسائل عبر واتساب على رقم الهاتف أعلاه بخصوص طلبي: تأكيد الطلب وتحديثاته. يمكنني إيقاف هذه الرسائل في أي وقت بالرد بكلمة «إيقاف».",
+    en: "I agree that Percé may send me WhatsApp messages at the phone number above about my order: its confirmation and order updates. I can stop these messages at any time by replying “إيقاف” or STOP.",
+  },
+  /**
+   * PROPOSED (pending legal review), Arabic-primary: the WhatsApp option of
+   * the REQUIRED confirmation-channel choice (switch on). Choosing it is the
+   * shopper's explicit WhatsApp opt-in (Meta: names the business, the
+   * channel, the number and the messages; says how to stop). The alternative
+   * is a phone call, so it is never a condition of buying.
+   */
+  "choice-ar1": {
+    primary: "ar",
+    ar: "عبر واتساب — أوافق على استلام رسائل من Percé عبر واتساب على رقم الهاتف أعلاه بخصوص هذا الطلب: تأكيده وتحديثاته. يمكنني إيقافها في أي وقت بالرد بكلمة «إيقاف».",
+    en: "On WhatsApp — I agree to receive messages from Percé on WhatsApp at the phone number above about this order: its confirmation and order updates. I can stop them at any time by replying “إيقاف” or STOP.",
+  },
+} as const satisfies Record<string, ConsentEntry>;
 
 /**
  * PROPOSED (pending legal review) — the required confirmation-channel block
@@ -51,32 +70,37 @@ export const WHATSAPP_CONSENT_TEXTS = {
  *   - phone option: confirmation by phone call; no WhatsApp message at all.
  * Neither option is preselected; one must be chosen to place the order.
  */
-export const CONFIRMATION_CHOICE_VERSION = "checkout-v3" as const;
+export const CONFIRMATION_CHOICE_VERSION = "choice-ar1" as const;
+/** The rest of the choice block (the WhatsApp option is WHATSAPP_CONSENT_TEXTS[CONFIRMATION_CHOICE_VERSION]). */
 export const CONFIRMATION_CHOICE_TEXT = {
   en: {
     legend: "Order confirmation",
     notice: "Percé confirms every cash-on-delivery order with you before it ships. Choose how we should confirm this one:",
-    whatsapp: "On WhatsApp — I agree to receive messages from Percé on WhatsApp at the phone number above about this order: its confirmation and order updates. Reply STOP at any time to stop them.",
     phone: "By phone call — Percé will call the phone number above to confirm. No WhatsApp messages.",
     fallback: "If a WhatsApp message cannot be delivered, or we get no reply, we will call you instead.",
   },
   ar: {
     legend: "تأكيد الطلب",
     notice: "تقوم Percé بتأكيد كل طلب بالدفع عند الاستلام معك قبل شحنه. اختر طريقة تأكيد هذا الطلب:",
-    whatsapp: "عبر واتساب — أوافق على استلام رسائل من Percé عبر واتساب على رقم الهاتف أعلاه بخصوص هذا الطلب: تأكيده وتحديثاته. يمكنني إيقافها في أي وقت بالرد بكلمة «إيقاف».",
     phone: "بمكالمة هاتفية — ستتصل Percé برقم الهاتف أعلاه لتأكيد الطلب، دون أي رسائل واتساب.",
     fallback: "إذا تعذّر توصيل رسالة واتساب أو لم يصلنا رد، سنتصل بك هاتفيًا.",
   },
-} as const satisfies Record<ConsentLocale, Record<"legend" | "notice" | "whatsapp" | "phone" | "fallback", string>>;
+} as const satisfies Record<ConsentLocale, Record<"legend" | "notice" | "phone" | "fallback", string>>;
+
+/** Label in front of the English translation of an Arabic-primary consent text. */
+export const ENGLISH_TRANSLATION_LABEL = "English translation (the Arabic text above is the primary wording):";
 
 export type ConfirmationChannel = "whatsapp" | "phone";
 
 export type WhatsAppConsentVersion = keyof typeof WHATSAPP_CONSENT_TEXTS;
 
 /** The optional checkbox's version (switch off). */
-export const CURRENT_WHATSAPP_CONSENT_VERSION: WhatsAppConsentVersion = "checkout-v2";
+export const CURRENT_WHATSAPP_CONSENT_VERSION: WhatsAppConsentVersion = "optin-ar1";
 /** The version recorded when the WhatsApp option of the required choice is picked (switch on). */
 export const MANDATORY_CHOICE_CONSENT_VERSION: WhatsAppConsentVersion = CONFIRMATION_CHOICE_VERSION;
+
+/** Versions that were the WhatsApp option of a choice with a phone alternative (never a condition of buying). */
+export const CHOICE_CONSENT_VERSIONS: ReadonlySet<WhatsAppConsentVersion> = new Set<WhatsAppConsentVersion>(["checkout-v3", "choice-ar1"]);
 
 /** The version a client that sends no version saw: the old optional box. */
 export const LEGACY_WHATSAPP_CONSENT_VERSION: WhatsAppConsentVersion = "checkout-v1";
@@ -85,8 +109,31 @@ export function isWhatsAppConsentVersion(v: unknown): v is WhatsAppConsentVersio
   return typeof v === "string" && Object.hasOwn(WHATSAPP_CONSENT_TEXTS, v);
 }
 
+export interface ConsentDisplay {
+  /** The primary wording (Arabic for Arabic-primary versions). */
+  primary: string;
+  primaryLang: ConsentLocale;
+  /** English translation, shown on English checkout for Arabic-primary versions. */
+  translation: string | null;
+  translationLabel: string | null;
+}
+
+/** What checkout shows next to the box / option for this version and checkout language. */
+export function whatsappConsentDisplay(version: WhatsAppConsentVersion, locale: ConsentLocale): ConsentDisplay {
+  const entry: ConsentEntry = WHATSAPP_CONSENT_TEXTS[version];
+  const loc: ConsentLocale = locale === "ar" ? "ar" : "en";
+  if (entry.primary === "ar") {
+    return loc === "ar"
+      ? { primary: entry.ar, primaryLang: "ar", translation: null, translationLabel: null }
+      : { primary: entry.ar, primaryLang: "ar", translation: entry.en, translationLabel: ENGLISH_TRANSLATION_LABEL };
+  }
+  return { primary: entry[loc], primaryLang: loc, translation: null, translationLabel: null };
+}
+
+/** The exact text recorded as evidence: everything shown, in the order shown. */
 export function whatsappConsentText(version: WhatsAppConsentVersion, locale: ConsentLocale): string {
-  return WHATSAPP_CONSENT_TEXTS[version][locale === "ar" ? "ar" : "en"];
+  const d = whatsappConsentDisplay(version, locale);
+  return d.translation ? `${d.primary}\n${d.translationLabel} ${d.translation}` : d.primary;
 }
 
 /**

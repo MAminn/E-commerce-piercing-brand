@@ -8,7 +8,7 @@ import {
   type ConsentLocale,
   isWhatsAppConsentVersion,
   LEGACY_WHATSAPP_CONSENT_VERSION,
-  MANDATORY_CHOICE_CONSENT_VERSION,
+  CHOICE_CONSENT_VERSIONS,
   type WhatsAppConsentVersion,
   whatsappConsentText,
 } from "#root/shared/whatsapp/consent-text";
@@ -67,11 +67,14 @@ export function planCheckoutConsent(input: CheckoutConsentInput): CheckoutConsen
   // on AND this order would really be messaged. Switch off: the box stays an
   // optional opt-in (the behaviour before mandatory consent), nothing is ever
   // refused and a channel, if sent, is ignored.
-  const required =
-    input.config.checkoutConsent === "required" && checkoutConsentRequired(input.mode, input.config, input.customerPhone, input.paymentMethod);
-  // Phone call chosen: no WhatsApp at all, whatever else the request says
-  // (a contradictory request is read the conservative way).
-  if (required && input.confirmationChannel === "phone") return { kind: "phone" };
+  // Would this order really be messaged (COD, and live / allow-listed pilot)?
+  const wouldMessage = checkoutConsentRequired(input.mode, input.config, input.customerPhone, input.paymentMethod);
+  // T3 — an explicit phone call ALWAYS wins, whatever the rollout switch and
+  // whatever else the request says (a contradictory request is read the
+  // conservative way): no WhatsApp consent is ever created for it. Where the
+  // order would otherwise be messaged it becomes a staff call task.
+  if (input.confirmationChannel === "phone") return wouldMessage ? { kind: "phone" } : { kind: "none" };
+  const required = input.config.checkoutConsent === "required" && wouldMessage;
   if (input.whatsappOptIn !== true) return required ? { kind: "refuse" } : { kind: "none" };
   // A tick on an online-payment order means nothing: no message is ever sent
   // for one, so nothing is recorded as if it were consent to one.
@@ -88,8 +91,8 @@ export function planCheckoutConsent(input: CheckoutConsentInput): CheckoutConsen
       consentTextVersion: version,
       consentLocale: locale,
       consentText: whatsappConsentText(version, locale),
-      // v3 always offered "by phone call" instead: the opt-in was not a condition.
-      required: required && version !== MANDATORY_CHOICE_CONSENT_VERSION,
+      // A choice version always offered "by phone call": the opt-in was not a condition.
+      required: required && !CHOICE_CONSENT_VERSIONS.has(version),
       mode: input.mode,
     },
   };

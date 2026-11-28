@@ -3,7 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   CONFIRMATION_CHOICE_TEXT,
+  CONFIRMATION_CHOICE_VERSION,
   CURRENT_WHATSAPP_CONSENT_VERSION,
+  ENGLISH_TRANSLATION_LABEL,
   MANDATORY_CHOICE_CONSENT_VERSION,
   WHATSAPP_CONSENT_REQUIRED_MESSAGE,
   WHATSAPP_CONSENT_TEXTS,
@@ -104,6 +106,28 @@ const type = (id: string, value: string) => fireEvent.change(document.getElement
 const placeOrderButton = () =>
   screen.getAllByRole("button").find((b) => b.getAttribute("type") === "submit" && /place order|إتمام الطلب/i.test(b.textContent ?? "")) as HTMLElement;
 
+
+/**
+ * T4 — the WhatsApp consent wording: Arabic primary (lang="ar", dir="rtl")
+ * on every page; on English checkout, the labelled English translation too.
+ */
+function expectConsentWording(version: keyof typeof WHATSAPP_CONSENT_TEXTS, locale: "en" | "ar", index = 0) {
+  const w = document.querySelectorAll("[data-testid=whatsapp-consent-wording]")[index];
+  expect(w, "consent wording rendered").toBeTruthy();
+  const primary = w?.querySelector("[data-consent-primary]");
+  const t = WHATSAPP_CONSENT_TEXTS[version] as { en: string; ar: string };
+  expect(primary?.textContent).toBe(t.ar);
+  expect(primary?.getAttribute("lang")).toBe("ar");
+  expect(primary?.getAttribute("dir")).toBe("rtl");
+  const translation = w?.querySelector("[data-consent-translation]");
+  if (locale === "en") {
+    expect(translation?.getAttribute("lang")).toBe("en");
+    expect(translation?.textContent).toBe(`${ENGLISH_TRANSLATION_LABEL} ${t.en}`);
+  } else {
+    expect(translation).toBeNull();
+  }
+}
+
 const phoneField = () => waitFor(() => expect(document.getElementById("phoneNumber")).not.toBeNull());
 async function fill(phone: string) {
   await phoneField();
@@ -202,7 +226,7 @@ describe("checkout — switch OFF (default): optional opt-in checkbox, as before
     expect(choiceBlock()).toBeNull();
     expect(optInBox()?.checked).toBe(false);
     expect(optInBox()?.getAttribute("aria-required")).toBeNull();
-    expect(screen.getByText(WHATSAPP_CONSENT_TEXTS[CURRENT_WHATSAPP_CONSENT_VERSION].en)).toBeTruthy();
+    expectConsentWording(CURRENT_WHATSAPP_CONSENT_VERSION, "en");
     expect(await submit()).toMatchObject({ whatsappOptIn: false });
     expect(screen.queryByText(EN_ERR)).toBeNull();
     fireEvent.click(optInBox() as HTMLInputElement);
@@ -239,9 +263,12 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     expect(waRadio()?.checked).toBe(false);
     expect(phoneRadio()?.checked).toBe(false);
     const en = CONFIRMATION_CHOICE_TEXT.en;
-    for (const text of [en.legend, en.notice, en.whatsapp, en.phone, en.fallback]) expect(screen.getByText(text), text).toBeTruthy();
-    // The WhatsApp option is the recorded consent text, word for word.
-    expect(en.whatsapp).toBe(WHATSAPP_CONSENT_TEXTS[MANDATORY_CHOICE_CONSENT_VERSION].en);
+    for (const text of [en.legend, en.notice, en.phone, en.fallback]) expect(screen.getByText(text), text).toBeTruthy();
+    // The WhatsApp option: Arabic-primary wording + English translation (= the recorded text).
+    expect(MANDATORY_CHOICE_CONSENT_VERSION).toBe(CONFIRMATION_CHOICE_VERSION);
+    expectConsentWording(CONFIRMATION_CHOICE_VERSION, "en");
+    // The wording is inside the WhatsApp radio's label (its accessible name).
+    expect(document.querySelector("label[for=whatsappChannel] [data-testid=whatsapp-consent-wording]")).not.toBeNull();
     await fill(OTHER);
     expect(await pressPlaceOrder()).toBeNull();
     expect(createOrder).not.toHaveBeenCalled();
@@ -284,7 +311,8 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     await fill(OTHER);
     await waitFor(() => expect(choiceBlock()).not.toBeNull());
     const ar = CONFIRMATION_CHOICE_TEXT.ar;
-    for (const text of [ar.legend, ar.notice, ar.whatsapp, ar.phone, ar.fallback]) expect(screen.getByText(text), text).toBeTruthy();
+    for (const text of [ar.legend, ar.notice, ar.phone, ar.fallback]) expect(screen.getByText(text), text).toBeTruthy();
+    expectConsentWording(CONFIRMATION_CHOICE_VERSION, "ar");
     expect(await pressPlaceOrder()).toBeNull();
     expect(await screen.findByText(AR_ERR)).toBeTruthy();
     fireEvent.click(waRadio() as HTMLInputElement);
@@ -404,7 +432,8 @@ describe("checkout — switch ON: required confirmation-channel choice (checkout
     expect(document.getElementById("checkout-whatsapp-opt-in")).toBeNull();
     expect(wa()?.checked).toBe(false);
     expect(phone()?.checked).toBe(false);
-    expect(screen.getByText(CONFIRMATION_CHOICE_TEXT.en.whatsapp)).toBeTruthy();
+    expectConsentWording(CONFIRMATION_CHOICE_VERSION, "en");
+    expect(document.querySelector("label[for=checkout-whatsapp-channel] [data-testid=whatsapp-consent-wording]")).not.toBeNull();
     await fillEditorial();
     expect(await submitForm()).toBeNull();
     expect(document.getElementById("checkout-whatsapp-channel-error")?.textContent).toMatch(EN_ERR);

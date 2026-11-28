@@ -31,6 +31,8 @@ export const WA_REVIEW_TYPES = [
   "no_reply_48h",
   "late_reply",
   "ineligible",
+  // The shopper chose "By phone call" at checkout: the dedicated call queue.
+  "call_to_confirm",
 ] as const;
 export type WaReviewType = (typeof WA_REVIEW_TYPES)[number];
 

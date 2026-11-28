@@ -84,7 +84,7 @@ Every COD order is still confirmed. WhatsApp is only one channel; staff call the
 
 | Why | Where it shows | What staff do |
 |---|---|---|
-| Customer chose "By phone call" | Review queue: "chose a phone call to confirm"; list `phone_requested` | Call, confirm or cancel the order as usual |
+| Customer chose "By phone call" | **Call to confirm** card (top of the screen), oldest first; list `phone_requested` | Call; press *Confirmed by phone* / *No answer — try later* / *Customer cancels*, then confirm or cancel the order in Orders |
 | No WhatsApp opt-in (switch off, box not ticked) | "Not sent" list, `no_consent` | Confirm by phone as before the feature |
 | Landline / not a mobile | "Not sent" list, `invalid_phone` | Call |
 | Opted out (STOP, now or earlier) | Review queue: "opted out … confirm manually"; `opted_out` | Call; never message them on WhatsApp |
@@ -93,6 +93,11 @@ Every COD order is still confirmed. WhatsApp is only one channel; staff call the
 
 Customers who opted out are not messaged again automatically, even if they tick or choose WhatsApp on a
 later order (staff get an item instead).
+
+## Message-log retention
+`WHATSAPP_MESSAGE_RETENTION_DAYS` is unset by default (nothing deleted). Set it only to an owner-approved
+period (≥ 30 days). Active confirmations, unsent messages, unprocessed events, pending orders, open staff
+cases, opt-outs (STOP) and the staff queue are always kept.
 
 ## Consent data
 `WHATSAPP_CONSENT_REQUEST_DETAILS` (default `anonymized`) decides what of the request is kept with the

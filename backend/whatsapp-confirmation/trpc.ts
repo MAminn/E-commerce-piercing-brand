@@ -12,6 +12,7 @@ import {
   getOrderTimeline,
   getOverview,
   listConfirmations,
+  listCallQueue,
   listReviewItems,
   resolveReviewItem,
   setDailyCap,
@@ -71,6 +72,12 @@ export const whatsappConfirmationRouter = t.router({
       assertOn();
       return await listConfirmations(ctx.db, input.filter, input.limit);
     }),
+
+  /** The "Call to confirm" queue (same permission as the staff queue). */
+  callQueue: adminProcedure.input(z.object({ includeClosed: z.boolean().default(false) }).optional()).query(async ({ ctx, input }) => {
+    assertOn();
+    return await listCallQueue(ctx.db, input?.includeClosed ?? false);
+  }),
 
   reviewItems: adminProcedure.input(z.object({ includeClosed: z.boolean().default(false) }).optional()).query(async ({ ctx, input }) => {
     assertOn();
