@@ -47,6 +47,8 @@ describe("tracking flags", () => {
       ga4BrowserPurchase: true,
       metaFbcFallback: true,
       ga4ClientIdContinuity: true,
+      // the effective GA4 purchase owner (a hint only; browser by default)
+      ga4PurchaseMode: "browser",
     });
     expect(readClientTrackingFlags({ TRACKING_EXCLUDE_INTERNAL: "" }).excludeDashboard).toBe(true);
   });

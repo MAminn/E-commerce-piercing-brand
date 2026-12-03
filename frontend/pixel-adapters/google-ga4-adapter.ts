@@ -7,6 +7,7 @@ import {
   type TrackingProductItem,
 } from "#root/shared/types/pixel-tracking";
 import type { PixelAdapter } from "./types";
+import { runGa4PurchaseGate, type Ga4PurchaseGateDeps } from "#root/frontend/tracking/ga4-purchase-gate";
 
 // ─── Window augmentation ────────────────────────────────────────────────────
 // window.dataLayer and window.gtag are already declared in pages/+Head.tsx.
@@ -93,6 +94,18 @@ export class GoogleGA4Adapter implements PixelAdapter {
     this.browserPurchase = enabled;
   }
 
+  /**
+   * The per-order GA4 purchase decision (frontend/tracking/ga4-purchase-gate.ts).
+   * When set, `purchase` is sent ONLY after the backend allowed it for that
+   * order — in every mode — and the mode flag above is not consulted. Every
+   * other GA4 event is untouched.
+   */
+  private purchaseGate: Ga4PurchaseGateDeps | null = null;
+
+  setPurchaseGate(deps: Ga4PurchaseGateDeps | null): void {
+    this.purchaseGate = deps;
+  }
+
   initialize(config: PixelConfig): void {
     if (typeof window === "undefined") return;
     this.measurementId = config.pixelId;
@@ -132,7 +145,12 @@ export class GoogleGA4Adapter implements PixelAdapter {
 
     const ga4EventName = GA4_EVENT_MAP[event.eventName as TrackingEventName];
 
-    // Server-owned GA4 purchase: the outbox sends it from the verified order.
+    if (event.eventName === TrackingEventName.CHECKOUT_COMPLETED && this.purchaseGate) {
+      this.sendGatedPurchase(event, this.purchaseGate);
+      return;
+    }
+
+    // No gate (older wiring): server-owned GA4 purchase per the page flag.
     if (!this.browserPurchase && event.eventName === TrackingEventName.CHECKOUT_COMPLETED) return;
 
     if (ga4EventName) {
@@ -154,6 +172,23 @@ export class GoogleGA4Adapter implements PixelAdapter {
   }
 
   // ── Private ───────────────────────────────────────────────────────────────
+
+  private sendGatedPurchase(event: TrackingEvent, gate: Ga4PurchaseGateDeps): void {
+    const orderId = event.ecommerce?.transactionId;
+    // A Purchase without its order cannot be decided: never sent.
+    if (!orderId) return;
+    const ga4EventName = GA4_EVENT_MAP[TrackingEventName.CHECKOUT_COMPLETED] ?? "purchase";
+    const params = buildGA4Params(event);
+    const send = (onDispatched?: () => void) => {
+      if (typeof window === "undefined" || typeof window.gtag !== "function") return;
+      window.gtag(
+        "event",
+        ga4EventName,
+        onDispatched ? { ...params, event_callback: onDispatched, event_timeout: 2000 } : params,
+      );
+    };
+    void runGa4PurchaseGate(orderId, send, gate).catch(() => {});
+  }
 
   private injectSdk(): void {
     // Check if the script was already injected by SSR (+Head.tsx)

@@ -9,6 +9,10 @@
  * are GA4's own pseudonymous client_id / session_id.
  */
 
+// One consent policy for the server path and the browser fallback.
+import { purchaseConsentAllows, type PurchaseConsentPolicy } from "./ownership";
+export type { PurchaseConsentPolicy };
+
 /** Must equal frontend/tracking/purchase-event.ts PURCHASE_CURRENCY (test-enforced). */
 export const GA4_PURCHASE_CURRENCY = "EGP";
 
@@ -34,10 +38,6 @@ export interface PurchaseContextInput {
   consentMarketing: boolean | null;
 }
 
-export interface PurchaseConsentPolicy {
-  consentRequired: boolean;
-  consentCategory: string | null;
-}
 
 export interface Ga4MpItem {
   item_id: string;
@@ -91,9 +91,7 @@ export function aggregatePurchaseItems(lines: readonly PurchaseLineInput[]): Ga4
 }
 
 function consentGranted(policy: PurchaseConsentPolicy, ctx: PurchaseContextInput | null): boolean {
-  if (!policy.consentRequired) return true;
-  const category = policy.consentCategory === "marketing" ? "marketing" : "analytics";
-  return (category === "marketing" ? ctx?.consentMarketing : ctx?.consentAnalytics) === true;
+  return purchaseConsentAllows(policy, ctx);
 }
 
 export function buildPurchaseBody(input: {

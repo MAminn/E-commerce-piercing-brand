@@ -9,7 +9,7 @@
  * is a secret.
  */
 
-import { browserSendsGa4Purchase } from "./ga4-purchase-owner";
+import { browserSendsGa4Purchase, ga4PurchaseModeForPages, type Ga4PurchaseOwner } from "./ga4-purchase-owner";
 
 type Env = Record<string, string | undefined>;
 
@@ -82,6 +82,14 @@ export interface ClientTrackingFlags {
    * which restores the previous snippet byte for byte.
    */
   ga4ClientIdContinuity: boolean;
+  /**
+   * The EFFECTIVE GA4_PURCHASE_OWNER when this page was rendered. A HINT only:
+   * the confirmation page asks the backend for a per-order decision in every
+   * mode (frontend/tracking/ga4-purchase-gate.ts) and uses this value only
+   * when that decision cannot be obtained — `server` then means "do not send",
+   * anything else "send as before".
+   */
+  ga4PurchaseMode: Ga4PurchaseOwner;
 }
 
 export function readClientTrackingFlags(env: Env = process.env): ClientTrackingFlags {
@@ -91,5 +99,6 @@ export function readClientTrackingFlags(env: Env = process.env): ClientTrackingF
     ga4BrowserPurchase: browserSendsGa4Purchase(),
     metaFbcFallback: !isEnvFlagOff(env.META_FBC_FALLBACK),
     ga4ClientIdContinuity: !isEnvFlagOff(env.GA4_CLIENT_ID_CONTINUITY),
+    ga4PurchaseMode: ga4PurchaseModeForPages(),
   };
 }

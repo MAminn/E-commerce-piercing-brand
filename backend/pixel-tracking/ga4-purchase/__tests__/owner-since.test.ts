@@ -44,7 +44,11 @@ describe("effectiveGa4PurchaseOwnerSince", () => {
   it("the boot readiness check sets it when shadow is confirmed (≈ boot time)", async () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     const before = Date.now();
-    const db = { execute: vi.fn(async () => ({ rows: [{ outbox: true, context: true, unique_idx: true }] })) };
+    const db = {
+      execute: vi.fn(async () => ({
+        rows: [{ outbox: true, context: true, unique_idx: true, outbox_cols: 11, context_cols: 6, owner_guard: true }],
+      })),
+    };
     await initGa4PurchaseOwner(db as never, { GA4_PURCHASE_OWNER: "shadow" });
     const since = effectiveGa4PurchaseOwnerSince();
     expect(since).not.toBeNull();

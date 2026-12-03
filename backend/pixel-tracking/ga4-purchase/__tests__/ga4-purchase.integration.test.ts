@@ -412,26 +412,33 @@ describeIfDb("GA4 server-owned purchase (integration)", () => {
   });
 
   // ── attribution / consent policy ───────────────────────────────────────
-  it("no GA4 cookie: held as missing_client_id, nothing sent, visible in diagnostics", async () => {
+  it("no GA4 cookie: owned by the browser fallback (not held forever), the worker sends nothing, visible in diagnostics", async () => {
+    // 0075: an order without a valid client id used to be held for ever while
+    // the browser was told not to send — lost. It is now handed to the
+    // confirmation page (browser_fallback), which may claim it once.
     const o = await placeOrder("server", { cookies: {} });
     const [ctx] = await contextOf(o.id);
-    expect(ctx).toMatchObject({ gaClientId: null, gaSessionId: null });
+    expect(ctx).toMatchObject({ gaClientId: null, gaSessionId: null, clientIdSource: null });
     const sent: Sent[] = [];
     await tick("server", okFetch(sent));
     expect(sent.filter((s) => s.body.events[0].params.transaction_id === o.id)).toHaveLength(0);
     const [row] = await outboxOf(o.id);
-    expect(row).toMatchObject({ status: "held", heldReason: "missing_client_id", attempts: 0 });
+    expect(row).toMatchObject({ status: "browser_fallback", purchaseOwner: "browser_fallback", ownerReason: "missing_client_id", attempts: 0 });
     const d = await diagnostics.getGa4PurchaseDiagnostics(db as never, 1);
     expect(d.attribution.missingClientId).toBeGreaterThanOrEqual(1);
-    expect(d.recentProblems.some((p) => p.orderId === o.id && p.heldReason === "missing_client_id")).toBe(true);
+    expect(d.ownership.some((r) => r.mode === "server" && r.owner === "browser_fallback" && r.reason === "missing_client_id" && r.rows >= 1)).toBe(true);
   });
 
   it("consent required by the GA4 row: no / denied consent is held, granted consent is sent", async () => {
-    await setGa4Config({ consentRequired: true, consentCategory: "analytics" });
+    // Rows written while consent was NOT required; the GA4 row then switches
+    // to "required" at runtime. The worker applies the policy at send time.
+    // (Orders placed while it is required are recorded as shadow — D4,
+    // covered in ownership-claims.integration.test.ts.)
     const future = Date.now() + 3600e3;
     const denied = await placeOrder("server", { cookies: { ...COOKIES, _tracking_consent: JSON.stringify({ g: 1, a: 0, m: 0, ex: future }) } });
     const unknown = await placeOrder("server");
     const granted = await placeOrder("server", { cookies: { ...COOKIES, _tracking_consent: JSON.stringify({ g: 1, a: 1, m: 0, ex: future }) } });
+    await setGa4Config({ consentRequired: true, consentCategory: "analytics" });
     const sent: Sent[] = [];
     await tick("server", okFetch(sent));
     const sentIds = sent.map((s) => s.body.events[0].params.transaction_id);
@@ -475,6 +482,8 @@ describeIfDb("GA4 server-owned purchase (integration)", () => {
     } as never);
     // An eligible COD order whose row is missing (as if its enqueue had failed).
     const gap = await placeOrder("browser");
+    // Diagnostics are read while shadow runs (in browser mode no row is expected, so nothing is a gap).
+    owner.setEffectiveGa4PurchaseOwner("shadow");
     const d = await diagnostics.getGa4PurchaseDiagnostics(db as never, 1);
     expect(d.shadowCoverage.candidates).toBeGreaterThanOrEqual(2);
     expect(d.shadowCoverage.withoutBrowserBeacon).toBeGreaterThanOrEqual(1);

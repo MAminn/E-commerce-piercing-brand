@@ -28,6 +28,7 @@ import { EngagementTracker } from "#root/frontend/pixel-adapters/engagement-trac
 import { GoogleGA4Adapter, setGa4HitsDisabled } from "#root/frontend/pixel-adapters/google-ga4-adapter";
 import { MetaPixelAdapter } from "#root/frontend/pixel-adapters/meta-pixel-adapter";
 import { registerPageViewSink } from "#root/frontend/tracking/page-view";
+import { createGa4PurchaseGateDeps } from "#root/frontend/tracking/ga4-purchase-gate-client";
 import { ensureFbcCookie, hasCookie } from "#root/frontend/tracking/fbc-cookie";
 import { readFbcHint, rememberFbclid, safeLocalStorage } from "#root/frontend/tracking/fbc-hint";
 
@@ -110,6 +111,7 @@ export function TrackingProvider({
   metaAdvancedMatching = false,
   metaCustomer = null,
   ga4BrowserPurchase = true,
+  ga4PurchaseMode,
   metaFbcFallback = false,
 }: {
   children: ReactNode;
@@ -137,6 +139,13 @@ export function TrackingProvider({
    */
   ga4BrowserPurchase?: boolean;
   /**
+   * trackingFlags.ga4PurchaseMode — the mode this page was rendered in. The
+   * GA4 `purchase` is decided per order by the backend in EVERY mode
+   * (frontend/tracking/ga4-purchase-gate.ts); this is only the fallback when
+   * no decision can be obtained. Meta and the beacon never consult it.
+   */
+  ga4PurchaseMode?: "browser" | "shadow" | "server";
+  /**
    * META_FBC_FALLBACK (pageContext.trackingFlags.metaFbcFallback): a landing
    * ?fbclid= is kept in localStorage and every /api/track event carries it as
    * `fbcHint` (frontend/tracking/fbc-hint.ts). Off → nothing stored or sent.
@@ -156,6 +165,8 @@ export function TrackingProvider({
   metaCustomerRef.current = metaCustomer;
   const ga4BrowserPurchaseRef = useRef(ga4BrowserPurchase);
   ga4BrowserPurchaseRef.current = ga4BrowserPurchase;
+  const ga4PurchaseModeRef = useRef(ga4PurchaseMode);
+  ga4PurchaseModeRef.current = ga4PurchaseMode;
   // One id per page load even when localStorage is unavailable (then
   // getSessionId() returns a new id per call): events and the pixel's
   // external_id must agree.
@@ -480,6 +491,7 @@ export function TrackingProvider({
               }
               if (adapter instanceof GoogleGA4Adapter) {
                 adapter.setBrowserPurchase(ga4BrowserPurchaseRef.current);
+                adapter.setPurchaseGate(createGa4PurchaseGateDeps(ga4PurchaseModeRef.current));
               }
               adapter.initialize(config);
               registry.register(adapter);

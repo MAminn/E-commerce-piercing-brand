@@ -7,7 +7,11 @@ import {
   orderItem,
 } from "#root/shared/database/drizzle/schema";
 import { db as createDb, type DatabaseClient } from "#root/shared/database/drizzle/db";
-import { effectiveGa4PurchaseOwner, type Ga4PurchaseOwner } from "#root/shared/config/ga4-purchase-owner";
+import {
+  effectiveGa4PurchaseOwner,
+  GA4_MEASUREMENT_ID_PATTERN,
+  type Ga4PurchaseOwner,
+} from "#root/shared/config/ga4-purchase-owner";
 import { loadGa4ServerConfig, type Ga4ServerConfig } from "./config";
 import { setGa4PurchaseWorkerKick } from "./enqueue";
 import {
@@ -20,6 +24,13 @@ import { sendPurchaseToGa4, type FetchLike } from "./transport";
 
 /**
  * Background delivery of the GA4 purchase outbox.
+ *
+ * ONLY rows written in server mode whose decided owner is `server` are ever
+ * claimed (purchase_owner = 'server' AND mode = 'server'). Never claimed:
+ * browser_fallback rows (the confirmation page owns them), shadow rows,
+ * rows a browser took over after a rollback (status browser_claimed), and
+ * historical rows written before migration 0075 (purchase_owner NULL) — so
+ * nothing from before ownership existed is ever replayed.
  *
  * server mode — claims due rows (`pending` whose next_attempt_at has come,
  *   or `sending` whose lease expired after a crash) with
@@ -65,7 +76,7 @@ export interface TickReport {
   failed: number;
   held: number;
   lostLease: number;
-  skipped?: "browser_mode" | "no_config" | "no_api_secret" | "ga4_disabled";
+  skipped?: "browser_mode" | "no_config" | "no_api_secret" | "ga4_disabled" | "invalid_measurement_id";
 }
 
 async function buildForOrder(
@@ -142,8 +153,10 @@ async function claimDueRows(database: DatabaseClient, token: string, now: Date, 
         updated_at = ${now.toISOString()}::timestamptz
     WHERE o.id IN (
       SELECT id FROM ga4_purchase_outbox
-      WHERE (status = 'pending' AND next_attempt_at <= ${now.toISOString()}::timestamptz)
-         OR (status = 'sending' AND locked_until < ${now.toISOString()}::timestamptz)
+      WHERE mode = 'server'
+        AND purchase_owner = 'server'
+        AND ((status = 'pending' AND next_attempt_at <= ${now.toISOString()}::timestamptz)
+          OR (status = 'sending' AND locked_until < ${now.toISOString()}::timestamptz))
       ORDER BY next_attempt_at
       LIMIT ${limit}
       FOR UPDATE SKIP LOCKED
@@ -169,6 +182,8 @@ export async function runGa4PurchaseTick(deps: Ga4PurchaseWorkerDeps): Promise<T
   if (!config) return { ...report, skipped: "no_config" };
   if (!config.enabled) return { ...report, skipped: "ga4_disabled" };
   if (!config.apiSecret) return { ...report, skipped: "no_api_secret" };
+  // GA4 answers 2xx even for an unknown measurement id: refuse to send at all.
+  if (!GA4_MEASUREMENT_ID_PATTERN.test(config.measurementId.trim())) return { ...report, skipped: "invalid_measurement_id" };
   const apiSecret = config.apiSecret;
 
   const token = v4();

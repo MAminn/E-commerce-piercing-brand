@@ -52,6 +52,13 @@ const PUBLIC = new Set([
   "pixelTracking.consent.record",
   "pixelTracking.consent.update",
   "pixelTracking.consent.bySession",
+  // The confirmation page's GA4 purchase decision / acknowledgement /
+  // shadow observation: public, but every call needs the order's capability
+  // token (backend/pixel-tracking/ga4-purchase/browser-token.ts) — the order
+  // id alone grants nothing — and is rate-limited per IP and per order.
+  "pixelTracking.ga4Purchase.browserDecision",
+  "pixelTracking.ga4Purchase.browserAck",
+  "pixelTracking.ga4Purchase.browserObserve",
   "payment.methods",
   "payment.createSession",
   "payment.verify",

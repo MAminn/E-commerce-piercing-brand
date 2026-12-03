@@ -25,6 +25,8 @@ import { navigate } from "vike/client/router";
 import { useTracking } from "#root/frontend/contexts/TrackingContext";
 import { TrackingEventName } from "#root/shared/types/pixel-tracking";
 import { savePurchaseItems } from "#root/frontend/tracking/purchase-event";
+import { readGa4IdentityForCheckout } from "#root/frontend/tracking/ga4-identity";
+import { saveGa4PurchaseToken } from "#root/frontend/tracking/ga4-purchase-token";
 import {
   buildOrderConfirmationUrl,
   saveOrderEmail,
@@ -371,6 +373,11 @@ export default function CheckoutPage() {
         selectedOptions: optionsPayload(item.selectedOptions),
       }));
 
+      // GA4 ids for the server-owned GA4 purchase: one ≤ 300 ms read, no
+      // wait at all when gtag is blocked or missing, never throws — an
+      // analytics problem can never hold up or fail the order.
+      const ga4Identity = await readGa4IdentityForCheckout();
+
       // Submit order via tRPC (with paymentMethod)
       const result = await trpc.order.create.mutate({
         customerName: formValues.fullName || "",
@@ -398,6 +405,7 @@ export default function CheckoutPage() {
         whatsappOptIn: whatsAppBlockApplies && formValues.whatsappOptIn === "true",
         whatsappConsentVersion: CURRENT_WHATSAPP_CONSENT_VERSION,
         whatsappConsentLocale: locale === "ar" ? "ar" : "en",
+        ga4Identity,
       });
 
       if (!result.success) {
@@ -414,6 +422,31 @@ export default function CheckoutPage() {
         } catch {
           /* best-effort */
         }
+      }
+
+      // The order's GA4 purchase capability: the confirmation page needs it
+      // to ask whether this browser may send the GA4 purchase (never in a URL).
+      if (orderId) {
+        const local = (() => {
+          try {
+            return window.localStorage;
+          } catch {
+            return null;
+          }
+        })();
+        const session = (() => {
+          try {
+            return window.sessionStorage;
+          } catch {
+            return null;
+          }
+        })();
+        saveGa4PurchaseToken({ local, session }, orderId, result.result?.ga4PurchaseToken ?? null, {
+          // Creation-time hint: lets the page decide safely if its decision
+          // request times out (frontend/tracking/ga4-purchase-gate.ts).
+          mode: result.result?.ga4PurchaseMode ?? null,
+          cod: selectedPaymentMethod === "cod",
+        });
       }
 
       // Stop any pending abandoned-cart emails for this browser session now

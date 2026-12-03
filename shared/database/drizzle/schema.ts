@@ -1458,6 +1458,32 @@ export const ga4PurchaseContext = pgTable("ga4_purchase_context", {
   capturedAt: timestamp("captured_at", { withTimezone: true, mode: "date" })
     .defaultNow()
     .notNull(),
+  // ── 0075 (purchase ownership) — NULL on rows written before it ──────────
+  /** Where ga_client_id came from: ga_cookie | gtag | continuity (NULL = none). */
+  clientIdSource: text("client_id_source"),
+  /** Where ga_session_id came from: ga_session_cookie | gtag (NULL = none). */
+  sessionIdSource: text("session_id_source"),
+  /**
+   * SHA-256 (hex) of the per-order browser capability token returned only to
+   * the checkout that placed the order. The confirmation page needs the token
+   * itself to ask for / claim the browser GA4 purchase; the order id alone
+   * never grants it. The token is never stored.
+   */
+  browserTokenHash: text("browser_token_hash"),
+  /** Effective GA4_PURCHASE_OWNER when the order was created. */
+  capturedMode: text("captured_mode"),
+  // Confirmation-page decision telemetry (server side: every authorised
+  // decision request; client side: the page's own fire-and-forget report,
+  // which also covers requests that timed out or failed in the browser).
+  decisionRequests: integer("decision_requests").notNull().default(0),
+  decisionFirstAt: timestamp("decision_first_at", { withTimezone: true, mode: "date" }),
+  decisionLastReason: text("decision_last_reason"),
+  /** answered_send | answered_deny | timeout | error */
+  decisionClientOutcome: text("decision_client_outcome"),
+  /** round trip as the page measured it (timeouts: the wait it gave up after) */
+  decisionClientMs: integer("decision_client_ms"),
+  /** what the page then did: sent | suppressed */
+  decisionClientAction: text("decision_client_action"),
 });
 
 /**
@@ -1475,6 +1501,12 @@ export const ga4PurchaseContext = pgTable("ga4_purchase_context", {
  *             consent_denied, …); waits for an owner decision
  *   failed  — permanent: 4xx, invalid payload, past GA4's 72 h window, or
  *             attempts exhausted (last_error says which)
+ *   (0075, server-era rows only)
+ *   browser_fallback   — owned by the shopper's browser; waits for the
+ *                        confirmation page's claim. The worker never takes it.
+ *   browser_claimed    — a browser holds the one claim (fallback, or a
+ *                        server row taken over after a rollback)
+ *   browser_dispatched — that browser's gtag event_callback fired
  */
 export const ga4PurchaseOutbox = pgTable(
   "ga4_purchase_outbox",
@@ -1514,6 +1546,54 @@ export const ga4PurchaseOutbox = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true, mode: "date" })
       .defaultNow()
       .notNull(),
+
+    // ── 0075: purchase ownership (backend/pixel-tracking/ga4-purchase/ownership.ts)
+    // NULL on every row written before 0075 ("historical"): those rows are
+    // never claimed, sent or rewritten by the new code.
+    /**
+     * Who may deliver this purchase: `server` | `browser_fallback`. Decided
+     * once, in the milestone's own transaction. In `shadow` mode it is
+     * PROSPECTIVE (what server mode would do); nothing acts on it. Immutable
+     * (DB trigger) except through overrideGa4PurchaseOwner (logged).
+     */
+    purchaseOwner: text("purchase_owner"),
+    /** valid_client_id | missing_client_id | missing_context | consent_held */
+    ownerReason: text("owner_reason"),
+    ownerDecidedAt: timestamp("owner_decided_at", { withTimezone: true, mode: "date" }),
+    ownerPrevious: text("owner_previous"),
+    ownerOverrideAt: timestamp("owner_override_at", { withTimezone: true, mode: "date" }),
+    ownerOverrideBy: text("owner_override_by"),
+    ownerOverrideNote: text("owner_override_note"),
+    /** First time a confirmation page asked about this order (arrival). */
+    confirmationSeenAt: timestamp("confirmation_seen_at", { withTimezone: true, mode: "date" }),
+    /**
+     * ENFORCEABLE browser claim — set atomically once; the browser calls gtag
+     * only after it holds it. claim id = the page's one-off attempt id.
+     */
+    browserClaimId: uuid("browser_claim_id"),
+    browserClaimedAt: timestamp("browser_claimed_at", { withTimezone: true, mode: "date" }),
+    /** fallback | shadow_era | server_row_takeover */
+    browserClaimKind: text("browser_claim_kind"),
+    /**
+     * Effective mode of the instance that granted the claim. A
+     * server_row_takeover granted by a browser/shadow instance is either a
+     * rollback or an old instance during a rolling deployment — the row
+     * cannot tell which, so neither is claimed.
+     */
+    browserClaimMode: text("browser_claim_mode"),
+    /** gtag event_callback fired (NOT proof that GA4 received the hit). */
+    browserDispatchedAt: timestamp("browser_dispatched_at", { withTimezone: true, mode: "date" }),
+    /** ms from claim to event_callback as the browser measured it (≥ 2000 ≈ gtag timeout). */
+    browserDispatchMs: integer("browser_dispatch_ms"),
+    /**
+     * Shadow mode, OBSERVED ONLY: what the confirmation page did while the
+     * browser still owned every purchase. Never authorises anything and is
+     * never read by the enforceable claim, except that a shadow-era purchase
+     * observed as already sent is not sent again after activation.
+     */
+    observedClaimAt: timestamp("observed_claim_at", { withTimezone: true, mode: "date" }),
+    observedDispatchedAt: timestamp("observed_dispatched_at", { withTimezone: true, mode: "date" }),
+    observedDispatchMs: integer("observed_dispatch_ms"),
   },
   (table) => [
     uniqueIndex("ga4_purchase_outbox_order_id_idx").on(table.orderId),

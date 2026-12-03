@@ -61,11 +61,11 @@ import { persistBostaSyncStatus } from "#root/backend/orders/bosta/sync-status";
 import { isFincartEnabled } from "#root/backend/orders/fincart/config";
 import { logOrderEvent } from "#root/backend/orders/order-log";
 import { formatMoney } from "#root/shared/pricing/format-money";
-import { effectiveGa4PurchaseOwner } from "#root/shared/config/ga4-purchase-owner";
+import { effectiveGa4PurchaseOwner, ga4PurchaseStorageReady } from "#root/shared/config/ga4-purchase-owner";
 import { loadGa4ServerConfig } from "#root/backend/pixel-tracking/ga4-purchase/config";
 import {
   captureGa4PurchaseContextInTx,
-  enqueueGa4PurchaseInTx,
+  enqueueGa4PurchaseDetailedInTx,
   kickGa4PurchaseWorker,
 } from "#root/backend/pixel-tracking/ga4-purchase/enqueue";
 import { isPurchaseMilestone } from "#root/backend/pixel-tracking/ga4-purchase/eligibility";
@@ -193,6 +193,22 @@ export const createOrderSchema = z.object({
    * transaction; not stored on the order row.
    */
   whatsappOptIn: z.boolean().optional().default(false),
+  /**
+   * GA4 identifiers checkout read in the browser (gtag client / session id
+   * and the "perce_ga_cid" continuity copy) — server-owned GA4 purchase only.
+   * Untrusted: each value is re-validated against gtag.js's exact format and
+   * dropped otherwise (backend/pixel-tracking/ga4-purchase/identifiers.ts).
+   * Optional, length-capped, and never a reason to refuse an order.
+   */
+  ga4Identity: z
+    .object({
+      gtagClientId: z.string().max(64).nullish(),
+      gtagSessionId: z.string().max(32).nullish(),
+      continuityClientId: z.string().max(64).nullish(),
+    })
+    .partial()
+    .nullish()
+    .catch(undefined),
   /** Version of the acknowledgment text the browser showed (shared/whatsapp/consent-text.ts). */
   whatsappConsentVersion: z.string().trim().max(40).optional(),
   /** Language the acknowledgment was shown in. */
@@ -561,7 +577,8 @@ export const createOrder = (
         // Read before the transaction (cached); only picks which `_ga_<id>`
         // session cookie belongs to the store's GA4 property.
         let ga4MeasurementId: string | null = null;
-        if (ga4Owner !== "browser") {
+        const ga4Capture = ga4Owner !== "browser" || ga4PurchaseStorageReady();
+        if (ga4Capture) {
           try {
             ga4MeasurementId = (await loadGa4ServerConfig(db))?.measurementId ?? null;
           } catch {
@@ -1305,24 +1322,42 @@ export const createOrder = (
             });
           }
 
-          // ─── GA4 server-owned purchase (shadow / server mode only) ─────
+          // ─── GA4 purchase context + ownership ─────────────────────────
           // Same transaction as the order: the GA4 ids from this request's
-          // cookies (the only request that carries them), and for COD — a
-          // purchase from this moment — the outbox row. Online orders are
-          // enqueued when their payment is confirmed paid. Savepointed:
-          // neither write can fail the order.
-          if (ga4Owner !== "browser") {
-            await captureGa4PurchaseContextInTx(
+          // cookies (the only request that carries them) and from checkout's
+          // gtag read, plus the per-order browser token — whenever migration
+          // 0075 is in place, in every mode. For COD (a purchase from this
+          // moment) in shadow / server mode, the outbox row and its owner.
+          // Online orders are enqueued when their payment is confirmed paid.
+          // Savepointed: neither write can fail the order.
+          let ga4PurchaseToken: string | null = null;
+          if (ga4Capture) {
+            const captured = await captureGa4PurchaseContextInTx(
               tx,
-              { orderId: newOrder.id, cookies: analytics?.cookies ?? {}, measurementId: ga4MeasurementId },
+              {
+                orderId: newOrder.id,
+                cookies: analytics?.cookies ?? {},
+                measurementId: ga4MeasurementId,
+                browserIdentity: input.ga4Identity ?? null,
+              },
               ga4Owner,
             );
+            ga4PurchaseToken = captured.browserToken;
+          }
+          // The mode this order's purchase is recorded in (a COD purchase is
+          // decided now; server may be held back to shadow — D4). Returned to
+          // checkout as a hint the confirmation page may rely on ONLY when
+          // its per-order decision request times out (Gate 1 D1).
+          let ga4PurchaseMode: string = ga4Owner;
+          if (ga4Owner !== "browser") {
             if (isPurchaseMilestone("order_create", null, newOrder)) {
-              await enqueueGa4PurchaseInTx(
+              const enqueued = await enqueueGa4PurchaseDetailedInTx(
                 tx,
                 { orderId: newOrder.id, source: "order_create", eligibleAt: newOrder.createdAt },
                 ga4Owner,
               );
+              // No row (enqueue failed): the server can never send it either.
+              ga4PurchaseMode = enqueued.mode ?? (enqueued.result === "error" ? "browser" : ga4Owner);
             }
           }
 
@@ -1333,6 +1368,10 @@ export const createOrder = (
             // only snapshot, so the lines are stripped before they leave.
             // The admin reads the code back through `order.view` instead.
             ...newOrder,
+            // Per-order capability for the confirmation page's GA4 purchase
+            // decision / claim (null when not captured). Returned only here.
+            ga4PurchaseToken,
+            ga4PurchaseMode,
             items: stripOrderItemsMerchantFields([
               ...orderItems,
               ...bundleOrderItems,

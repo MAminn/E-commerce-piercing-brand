@@ -100,6 +100,95 @@ export function readGa4Identifiers(cookies: Ga4CookieInput, measurementId: strin
   };
 }
 
+// ─── Identity from every source (0075) ──────────────────────────────────────
+
+/** Where a stored client id came from, in priority order. */
+export type ClientIdSource = "ga_cookie" | "gtag" | "continuity";
+export type SessionIdSource = "ga_session_cookie" | "gtag";
+
+/**
+ * What checkout read in the browser just before placing the order
+ * (frontend/tracking/ga4-identity.ts). Untrusted input: every value is
+ * re-validated here and dropped unless it has gtag.js's exact shape.
+ */
+export interface BrowserGa4Identity {
+  /** gtag('get', <measurement id>, 'client_id') */
+  gtagClientId?: string | null;
+  /** gtag('get', <measurement id>, 'session_id') */
+  gtagSessionId?: string | null;
+  /** localStorage "perce_ga_cid" (GA4_CLIENT_ID_CONTINUITY copy of `_ga`). */
+  continuityClientId?: string | null;
+}
+
+export interface ResolvedGa4Identity extends Ga4Identifiers {
+  clientIdSource: ClientIdSource | null;
+  sessionIdSource: SessionIdSource | null;
+}
+
+/** GA4 client id as gtag.js returns it: "<random>.<first-visit-seconds>". */
+export function normalizeClientId(raw: unknown): string | null {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const v = String(raw).trim();
+  return /^\d{1,20}\.\d{1,20}$/.test(v) ? v : null;
+}
+
+/** GA4 session id as gtag.js returns it: the session start in seconds. */
+export function normalizeSessionId(raw: unknown): string | null {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const v = String(raw).trim();
+  return /^\d{1,20}$/.test(v) ? v : null;
+}
+
+/**
+ * Client id priority: 1. the `_ga` cookie on the order request, 2. the id
+ * gtag reported at checkout, 3. the "perce_ga_cid" continuity copy.
+ *
+ * The session id is kept only when it provably belongs to the chosen client
+ * id — never mixed across sources, never guessed:
+ *   - from `_ga_<id>` when the client id came from the `_ga` cookie (gtag
+ *     writes the two together), otherwise
+ *   - from gtag when gtag's own client id equals the chosen client id.
+ * Nothing is generated: no valid source → all NULL.
+ */
+export function resolveGa4Identity(
+  cookies: Ga4CookieInput,
+  measurementId: string | null | undefined,
+  browser: BrowserGa4Identity | null | undefined,
+): ResolvedGa4Identity {
+  const cookieClient = parseGaClientId(cookies._ga);
+  const gtagClient = normalizeClientId(browser?.gtagClientId);
+  const continuityClient = normalizeClientId(browser?.continuityClientId);
+  const gtagSession = normalizeSessionId(browser?.gtagSessionId);
+
+  let clientId: string | null = null;
+  let clientIdSource: ClientIdSource | null = null;
+  if (cookieClient) {
+    clientId = cookieClient;
+    clientIdSource = "ga_cookie";
+  } else if (gtagClient) {
+    clientId = gtagClient;
+    clientIdSource = "gtag";
+  } else if (continuityClient) {
+    clientId = continuityClient;
+    clientIdSource = "continuity";
+  }
+  if (!clientId) {
+    return { clientId: null, sessionId: null, sessionNumber: null, clientIdSource: null, sessionIdSource: null };
+  }
+
+  if (clientIdSource === "ga_cookie") {
+    const sessionCookie = gaSessionCookieName(measurementId);
+    const session = sessionCookie ? parseGaSessionCookie(cookies[sessionCookie]) : null;
+    if (session) {
+      return { clientId, sessionId: session.sessionId, sessionNumber: session.sessionNumber, clientIdSource, sessionIdSource: "ga_session_cookie" };
+    }
+  }
+  if (gtagSession && gtagClient === clientId) {
+    return { clientId, sessionId: gtagSession, sessionNumber: null, clientIdSource, sessionIdSource: "gtag" };
+  }
+  return { clientId, sessionId: null, sessionNumber: null, clientIdSource, sessionIdSource: null };
+}
+
 /**
  * `_tracking_consent` (frontend/contexts/ConsentContext.tsx →
  * serializeConsentCookie): {"g":1,"a":1,"m":0,"mt":"banner","ex":<ms>}.

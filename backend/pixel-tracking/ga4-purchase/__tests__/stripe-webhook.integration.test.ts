@@ -33,6 +33,8 @@ describeIfDb("Stripe webhook → GA4 purchase outbox (integration)", () => {
   let owner: typeof import("#root/shared/config/ga4-purchase-owner");
   const TAG = "ga4p-stripe-it-";
 
+  let ga4Snapshot: Array<typeof import("#root/shared/database/drizzle/schema").pixelConfig.$inferSelect> = [];
+
   beforeAll(async () => {
     process.env.DATABASE_URL = TEST_DB_URL;
     process.env.STRIPE_SECRET_KEY = "sk_test_it";
@@ -49,10 +51,24 @@ describeIfDb("Stripe webhook → GA4 purchase outbox (integration)", () => {
     });
     await app.register(stripeWebhookPlugin, { prefix: "/api/webhooks/stripe" });
     await app.ready();
+    // Server mode needs a deliverable GA4 row (N1); restored afterwards.
+    ga4Snapshot = await db.select().from(schema.pixelConfig).where(eq(schema.pixelConfig.platform, "google_ga4"));
+    await db.delete(schema.pixelConfig).where(eq(schema.pixelConfig.platform, "google_ga4"));
+    await db.insert(schema.pixelConfig).values({
+      platform: "google_ga4",
+      pixelId: "G-STRIPEIT01",
+      accessToken: "stripe-it-secret",
+      enabled: true,
+      consentRequired: false,
+    } as never);
+    (await import("#root/backend/pixel-tracking/ga4-purchase/config")).clearGa4ServerConfigCache();
   });
 
   afterAll(async () => {
     owner.setEffectiveGa4PurchaseOwner("browser");
+    await db.delete(schema.pixelConfig).where(eq(schema.pixelConfig.platform, "google_ga4"));
+    for (const row of ga4Snapshot) await db.insert(schema.pixelConfig).values(row);
+    (await import("#root/backend/pixel-tracking/ga4-purchase/config")).clearGa4ServerConfigCache();
     process.env.STRIPE_SECRET_KEY = "";
     await db.delete(schema.order).where(like(schema.order.customerEmail, `${TAG}%`));
     await app.close();
@@ -99,11 +115,13 @@ describeIfDb("Stripe webhook → GA4 purchase outbox (integration)", () => {
   it("first completion enqueues one purchase (stripe_webhook); replays add none", async () => {
     owner.setEffectiveGa4PurchaseOwner("server");
     const id = await insertStripeOrder();
+    // The order.create context (GA4 client id) — the owner is decided from it at `paid`.
+    await db.insert(schema.ga4PurchaseContext).values({ orderId: id, gaClientId: "1111111111.1730000000", clientIdSource: "ga_cookie" });
     expect((await deliver(id)).statusCode).toBe(200);
     expect((await deliver(id)).statusCode).toBe(200);
     const rows = await rowsFor(id);
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ source: "stripe_webhook", status: "pending", mode: "server" });
+    expect(rows[0]).toMatchObject({ source: "stripe_webhook", status: "pending", mode: "server", purchaseOwner: "server", ownerReason: "valid_client_id" });
     const [o] = await db.select().from(schema.order).where(eq(schema.order.id, id));
     expect(o).toMatchObject({ paymentStatus: "paid", status: "processing" });
   });

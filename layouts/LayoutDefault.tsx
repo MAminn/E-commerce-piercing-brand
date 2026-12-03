@@ -302,6 +302,8 @@ function LayoutShell({
           metaAdvancedMatching={Boolean(pageContext.trackingFlags?.metaAdvancedMatching)}
           // Missing flag (older server) = the browser keeps sending purchase.
           ga4BrowserPurchase={pageContext.trackingFlags?.ga4BrowserPurchase !== false}
+          // Fallback hint only; the purchase itself is decided per order.
+          ga4PurchaseMode={pageContext.trackingFlags?.ga4PurchaseMode}
           metaFbcFallback={Boolean(pageContext.trackingFlags?.metaFbcFallback)}
           metaCustomer={session}>
           <main
