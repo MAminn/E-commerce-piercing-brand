@@ -154,6 +154,24 @@ function Page() {
                       </dd>
                     </div>
                   )}
+                  {/* Administrative office (payment-gateway onboarding). Shown on
+                      this page only; it is deliberately not part of the
+                      footer contact settings. English text in every locale. */}
+                  <div data-testid='contact-admin-office'>
+                    <dt className='text-xs text-perce-ink-secondary'>
+                      <span dir='ltr' lang='en'>Administrative Office</span>
+                    </dt>
+                    <dd className='mt-1 text-sm leading-relaxed'>
+                      <span dir='ltr' lang='en'>
+                        83 Saudi Company Buildings, Hadayek El Qobba, Cairo, Egypt.
+                      </span>
+                    </dd>
+                    <dd className='mt-1.5 max-w-md text-xs text-perce-ink-secondary leading-relaxed'>
+                      <span dir='ltr' lang='en'>
+                        Percé operates exclusively online. This address is for administrative purposes only and is not a retail store or customer pickup location.
+                      </span>
+                    </dd>
+                  </div>
                   {contact.address && (
                     <div>
                       <dt className='text-xs text-perce-ink-secondary'>
