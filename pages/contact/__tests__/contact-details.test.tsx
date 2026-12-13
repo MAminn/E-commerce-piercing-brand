@@ -63,6 +63,23 @@ describe("Contact page details", () => {
     expect(within(details).getAllByRole("link")).toHaveLength(2);
   });
 
+  it("shows the administrative office below the phone, in English in every locale", () => {
+    for (const loc of ["en", "ar"] as const) {
+      mockLocale = loc;
+      footer = { contactPhone: "01035790911", contactEmail: "hello@example.com" };
+      const { unmount } = render(<Page />);
+      const office = screen.getByTestId("contact-admin-office");
+      expect(office.textContent).toContain("Administrative Office");
+      expect(office.textContent).toContain("83 Saudi Company Buildings, Hadayek El Qobba, Cairo, Egypt.");
+      expect(office.textContent).toContain(
+        "Percé operates exclusively online. This address is for administrative purposes only and is not a retail store or customer pickup location.",
+      );
+      const phoneRow = screen.getByRole("link", { name: "01035790911" }).closest("div");
+      expect(phoneRow?.nextElementSibling).toBe(office);
+      unmount();
+    }
+  });
+
   it("renders no details block when nothing is configured", () => {
     render(<Page />);
     expect(screen.queryByTestId("contact-details")).toBeNull();
