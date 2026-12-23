@@ -216,54 +216,8 @@ export async function loadLiveFacts(q: Q, decisionId: string, now: Date, opts: {
     const at = toDate(fp?.at);
     if (at && at.getTime() < firstProposedAt.getTime()) firstProposedAt = at;
   }
-  let human = 0;
-  let everDelivered = false;
-  let openAlerts: Array<{ id: string; reasonCode: string }> = [];
-  let otherAwbs = 0;
-  let alreadyApplied = false;
-  if (o) {
-    const [h] = await rows<{ changes: number; ever: boolean }>(
-      q,
-      sql`SELECT
-            count(*) FILTER (WHERE action IN ('status_changed', 'cancelled') AND created_at > ${firstProposedAt.toISOString()}::timestamptz
-                                   AND (note IS NULL OR note NOT LIKE '[ABS auto]%'))::int AS changes,
-            coalesce(bool_or(old_status = 'delivered' OR new_status = 'delivered'), false) AS ever
-          FROM order_log WHERE order_id = ${orderId}::uuid`,
-    );
-    human = Number(h?.changes ?? 0);
-    everDelivered = h?.ever === true;
-    const alerts = await rows<{ id: string; reason_code: string | null }>(
-      q,
-      sql`SELECT id, reason_code FROM abs_tracking_decision
-          WHERE decision = 'alert' AND acknowledged_at IS NULL
-            AND (awb = ${awb} OR order_id = ${orderId}::uuid
-                 OR awb IN (SELECT awb FROM abs_order_link WHERE order_id = ${orderId}::uuid))
-          ORDER BY created_at`,
-    );
-    openAlerts = alerts.filter((a) => isBlockingAlert(a.reason_code)).map((a) => ({ id: a.id, reasonCode: String(a.reason_code) }));
-    const [other] = await rows<{ n: number }>(
-      q,
-      sql`SELECT (
-            (SELECT count(*) FROM abs_order_link WHERE order_id = ${orderId}::uuid AND awb <> ${awb} AND state IN ('auto', 'confirmed'))
-          + (SELECT count(*) FROM abs_order_link l, jsonb_array_elements(l.candidates) c
-             WHERE l.state IN ('needs_review', 'unmatched') AND l.awb <> ${awb} AND c->>'orderId' = ${orderId})
-          )::int AS n`,
-    );
-    otherAwbs = Number(other?.n ?? 0);
-    const [ap] = await rows<{ hit: boolean }>(
-      q,
-      sql`SELECT EXISTS (SELECT 1 FROM abs_live_application WHERE outcome = 'applied'
-            AND (decision_id = ${decisionId}::uuid OR (order_id = ${orderId}::uuid AND to_status = 'delivered'))) AS hit`,
-    );
-    alreadyApplied = ap?.hit === true;
-  }
-  const [u] = await rows<{ hit: boolean }>(
-    q,
-    sql`SELECT EXISTS (
-          SELECT 1 FROM abs_audit_log a WHERE a.awb = ${awb} AND a.action IN ('link_reject', 'link_unlink')
-            AND a.at > coalesce((SELECT max(b.at) FROM abs_audit_log b WHERE b.awb = ${awb} AND b.action IN ('link_confirm', 'link_manual')), '-infinity'::timestamptz)
-        ) AS hit`,
-  );
+  const side = o && orderId ? await loadOrderSideFacts(q, { awb, orderId, decisionId, firstProposedAt }) : null;
+  const humanUnlinked = await loadHumanUnlinked(q, awb);
 
   const rawRev = s?.under_revision;
   const isUnderRevision = rawRev === true || rawRev === "true" ? true : rawRev === false || rawRev === "false" ? false : null;
@@ -314,14 +268,82 @@ export async function loadLiveFacts(q: Q, decisionId: string, now: Date, opts: {
           stockRestored: o.stock_restored === true,
         }
       : null,
-    humanStatusChangesSinceDecision: human,
-    everDelivered,
-    openAlerts,
-    otherAwbs,
-    humanUnlinked: u?.hit === true,
-    alreadyApplied,
+    humanStatusChangesSinceDecision: side?.humanStatusChangesSinceDecision ?? 0,
+    everDelivered: side?.everDelivered ?? false,
+    openAlerts: side?.openAlerts ?? [],
+    otherAwbs: side?.otherAwbs ?? 0,
+    humanUnlinked,
+    alreadyApplied: side?.alreadyApplied ?? false,
   };
   return { facts, meta: { awb, orderNumber: o ? Number(o.order_number) : null } };
+}
+
+export interface OrderSideFacts {
+  humanStatusChangesSinceDecision: number;
+  everDelivered: boolean;
+  openAlerts: Array<{ id: string; reasonCode: string }>;
+  otherAwbs: number;
+  alreadyApplied: boolean;
+}
+
+/**
+ * The order-side part of LiveFacts (order_log, alerts, other AWBs, applied
+ * rows). SELECT only. `decisionId` null = a proposal that is not stored yet
+ * (scripts/abs-tracking/refresh-dry-run.ts): only (order, delivered) counts
+ * as already applied.
+ */
+export async function loadOrderSideFacts(q: Q, a: { awb: string; orderId: string; decisionId: string | null; firstProposedAt: Date }): Promise<OrderSideFacts> {
+  const { awb, orderId, decisionId, firstProposedAt } = a;
+  const [h] = await rows<{ changes: number; ever: boolean }>(
+    q,
+    sql`SELECT
+          count(*) FILTER (WHERE action IN ('status_changed', 'cancelled') AND created_at > ${firstProposedAt.toISOString()}::timestamptz
+                                 AND (note IS NULL OR note NOT LIKE '[ABS auto]%'))::int AS changes,
+          coalesce(bool_or(old_status = 'delivered' OR new_status = 'delivered'), false) AS ever
+        FROM order_log WHERE order_id = ${orderId}::uuid`,
+  );
+  const alerts = await rows<{ id: string; reason_code: string | null }>(
+    q,
+    sql`SELECT id, reason_code FROM abs_tracking_decision
+        WHERE decision = 'alert' AND acknowledged_at IS NULL
+          AND (awb = ${awb} OR order_id = ${orderId}::uuid
+               OR awb IN (SELECT awb FROM abs_order_link WHERE order_id = ${orderId}::uuid))
+        ORDER BY created_at`,
+  );
+  const [other] = await rows<{ n: number }>(
+    q,
+    sql`SELECT (
+          (SELECT count(*) FROM abs_order_link WHERE order_id = ${orderId}::uuid AND awb <> ${awb} AND state IN ('auto', 'confirmed'))
+        + (SELECT count(*) FROM abs_order_link l, jsonb_array_elements(l.candidates) c
+           WHERE l.state IN ('needs_review', 'unmatched') AND l.awb <> ${awb} AND c->>'orderId' = ${orderId})
+        )::int AS n`,
+  );
+  const [ap] = await rows<{ hit: boolean }>(
+    q,
+    decisionId
+      ? sql`SELECT EXISTS (SELECT 1 FROM abs_live_application WHERE outcome = 'applied'
+              AND (decision_id = ${decisionId}::uuid OR (order_id = ${orderId}::uuid AND to_status = 'delivered'))) AS hit`
+      : sql`SELECT EXISTS (SELECT 1 FROM abs_live_application WHERE outcome = 'applied' AND order_id = ${orderId}::uuid AND to_status = 'delivered') AS hit`,
+  );
+  return {
+    humanStatusChangesSinceDecision: Number(h?.changes ?? 0),
+    everDelivered: h?.ever === true,
+    openAlerts: alerts.filter((x) => isBlockingAlert(x.reason_code)).map((x) => ({ id: x.id, reasonCode: String(x.reason_code) })),
+    otherAwbs: Number(other?.n ?? 0),
+    alreadyApplied: ap?.hit === true,
+  };
+}
+
+/** abs_audit_log: a reject / unlink of this AWB after its last confirm / manual link. SELECT only. */
+export async function loadHumanUnlinked(q: Q, awb: string): Promise<boolean> {
+  const [u] = await rows<{ hit: boolean }>(
+    q,
+    sql`SELECT EXISTS (
+          SELECT 1 FROM abs_audit_log a WHERE a.awb = ${awb} AND a.action IN ('link_reject', 'link_unlink')
+            AND a.at > coalesce((SELECT max(b.at) FROM abs_audit_log b WHERE b.awb = ${awb} AND b.action IN ('link_confirm', 'link_manual')), '-infinity'::timestamptz)
+        ) AS hit`,
+  );
+  return u?.hit === true;
 }
 
 // ─── Outcome rows ───────────────────────────────────────────────────────────

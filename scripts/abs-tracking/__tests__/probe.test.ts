@@ -169,6 +169,14 @@ describe("ABS probe — full run against a mocked ABS", () => {
     expect(report.steps.find((s) => s.step === 2)?.summary).toMatch(/tracking\/bulk \(403\)/);
   });
 
+  it("a 200 from /tracking/bulk whose body does not parse is NOT a pass (the refresh fallback could not use it)", async () => {
+    const abs = mockAbs((req) => (req.path === "/api/v1/tracking/bulk" ? { status: 200, body: { success: true, data: [{ awb: "X" }] } } : healthy(req)));
+    const report = await run(abs.impl);
+    const step2 = report.steps.find((s) => s.step === 2);
+    expect(step2?.result).not.toBe("PASS");
+    expect((step2?.details as { endpoints: Record<string, unknown> }).endpoints["POST /api/v1/tracking/bulk"]).toBe("200 but the response did not match the expected shape");
+  });
+
   it("page 2 repeating page-1 rows (page parameter ignored) fails the pagination step", async () => {
     const abs = mockAbs((req) => {
       if (req.path === "/api/v1/shipments/list" && Number(req.body.limit) === 5) return { status: 200, body: { data: [row("AWB1000001")], hasMore: true, nextCursor: null } };

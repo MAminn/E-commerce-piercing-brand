@@ -931,6 +931,140 @@ describeIfDb("ABS Live — automatic Delivered (integration)", () => {
     expect(hist.map((h) => `${h.status}/${h.source}`).sort()).toEqual(["IN_TRANSIT/poll", "OUT_FOR_DELIVERY/bulk"]);
   });
 
+  it("idempotency: an order a person already marked Delivered is never re-marked by the refresh — no order, order_log, email, WhatsApp, stock or ERP change", async () => {
+    const o = await createOrder({ total: 855 });
+    const T = new Date();
+    await seedWatermark(new Date(T.getTime() - 4 * HOUR));
+    const created = new Date(T.getTime() - DAY);
+    const asNew = shipment(o, { status: "NEW", statusRaw: "NEW", lastEventCode: null, collectedCash: null, deliveryDate: null, absCreatedAt: created, raw: { awb: o.awb, isUnderRevision: false, status: "NEW" } });
+    const asDelivered = shipment(o, { absCreatedAt: created, deliveryDate: new Date(T.getTime() - 3 * HOUR), collectedCash: 855, cash: 855 });
+    let windowRows: Shipment[] = [asNew];
+    const src = staleSource({ windowRows: () => windowRows, sweepRows: () => [asDelivered], sweepBefore: new Date(T.getTime() - 12 * HOUR) });
+    const run = (at: Date) => worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => at, log: () => {}, isLive: () => true });
+    await run(new Date(T.getTime() - 3 * HOUR)); // stale NEW, as production had it
+    windowRows = [];
+    // 23 Dec: the owner marks it Delivered by hand (admin path: order_log + review email).
+    await adminSetStatus(o.id, "delivered");
+    const before = await snapshotExisting();
+    const logsBefore = await statusLogs(o.id);
+    const emailsBefore = await reviewQueue(o.id);
+    const v0 = (await erp.getOrdersForExport(db as never, [o.id]))[0]?.version;
+
+    // Refresh sees DELIVERED; then more ticks well past the settle window.
+    const r1 = await run(new Date(T.getTime() - 2 * HOUR));
+    expect(r1.refresh).toMatchObject({ candidates: 1, rechecked: 1, updated: 1 });
+    const r2 = await run(new Date(T.getTime() - HOUR));
+    const r3 = await run(T);
+    const latest = (await db.execute(sql`SELECT decision, reason_code, applied FROM abs_tracking_decision WHERE awb = ${o.awb} ORDER BY last_seen_at DESC, created_at DESC LIMIT 1`)) as unknown as { rows: Array<Record<string, unknown>> };
+    // Guard 1 (rules.ts decide): order already delivered → no_action, never proposed.
+    expect(latest.rows[0]).toEqual({ decision: "no_action", reason_code: "already_delivered", applied: false });
+    for (const r of [r1, r2, r3]) expect(r.live?.applied ?? 0).toBe(0);
+    expect(await applications()).toHaveLength(0);
+    // Nothing outside abs_* changed: order, order_log, order_item, product (stock), scheduled_email, wa_* …
+    expect(changedTables(before, await snapshotExisting())).toEqual([]);
+    expect(await statusLogs(o.id)).toEqual(logsBefore);
+    expect(await reviewQueue(o.id)).toEqual(emailsBefore);
+    expect((await erp.getOrdersForExport(db as never, [o.id]))[0]?.version).toBe(v0);
+
+    // Guard 2 (live-rules preCheck), in case a stale would_mark_delivered row exists: already_delivered.
+    const { facts } = await live.loadLiveFacts(db, await latestDecisionId(o.awb), T);
+    const { preCheck } = await import("../live-rules");
+    expect(preCheck({ ...facts, decision: facts.decision ? { ...facts.decision, decision: "would_mark_delivered" } : null }, live.liveConfigOf(cfg.readAbsTrackingConfig(ENV_AUTO)))).toMatchObject({ ok: false, reason: "already_delivered" });
+  });
+
+  it("refresh dry run (scripts/abs-tracking/refresh-dry-run): read-only connection, no row changes anywhere, counts match what the real ticks then do", async () => {
+    const T = new Date();
+    await seedWatermark(new Date(T.getTime() - 4 * HOUR));
+    const created = new Date(T.getTime() - DAY);
+    const fresh = (o: Seeded, p: Partial<Shipment> = {}) =>
+      shipment(o, { status: "NEW", statusRaw: "NEW", lastEventCode: null, collectedCash: null, deliveryDate: null, absCreatedAt: created, raw: { awb: o.awb, isUnderRevision: false, status: "NEW" }, ...p });
+    const a = await createOrder({ total: 855 }); // ABS delivered, amount ok → auto
+    const b = await createOrder({ total: 855 }); // delivered by hand on the website
+    const c = await createOrder({ total: 855 }); // ABS collected 800 → cod_mismatch
+    const d = await createOrder(); // still in transit, unchanged
+    const e = await createOrder(); // returned to shipper
+    const f = await createOrder(); // ABS no longer returns it
+    const dInTransit = fresh(d, { status: "IN_TRANSIT", statusRaw: "IN_TRANSIT", raw: { awb: d.awb, isUnderRevision: false } });
+    let windowRows: Shipment[] = [fresh(a), fresh(b), fresh(c), dInTransit, fresh(e), fresh(f)];
+    const delivered = (o: Seeded, collected: number) => shipment(o, { absCreatedAt: created, deliveryDate: new Date(T.getTime() - 3 * HOUR), cash: o.total, collectedCash: collected });
+    const sweep = [
+      delivered(a, 855),
+      delivered(b, 855),
+      delivered(c, 800),
+      dInTransit,
+      shipment(e, { status: "RETURNED_TO_SHIPPER", statusRaw: "RETURNED_TO_SHIPPER", lastEventCode: "SHP_RTN_SHPR", collectedCash: null, deliveryDate: null, absCreatedAt: created }),
+    ];
+    const src = {
+      ...staleSource({ windowRows: () => windowRows, sweepRows: () => sweep, sweepBefore: new Date(T.getTime() - 12 * HOUR) }),
+      bulkTrack: async (awbs: string[]) => ({ found: [], notFound: awbs, skipped: 0 }),
+    };
+    await worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => new Date(T.getTime() - 3 * HOUR), log: () => {}, isLive: () => true });
+    windowRows = [];
+    await adminSetStatus(b.id, "delivered");
+
+    // ── the dry run, on a read-only session ──
+    const { readOnlyPool, runRefreshDryRun, formatDryRunSummary } = await import("#root/scripts/abs-tracking/refresh-dry-run-core");
+    const pool = readOnlyPool(TEST_DB_URL as string);
+    const { drizzle } = await import("drizzle-orm/node-postgres");
+    const roDb = drizzle(pool, { schema }) as unknown as Db;
+    const all = async () => {
+      const t = (await db.execute(sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`)) as unknown as { rows: Array<{ table_name: string }> };
+      const out: Record<string, string> = {};
+      for (const { table_name } of t.rows) {
+        const r = (await db.execute(sql.raw(`SELECT count(*)::int || ':' || coalesce(md5(string_agg(md5(t::text), '' ORDER BY md5(t::text))), '-') AS h FROM "${table_name}" t`))) as unknown as { rows: Array<{ h: string }> };
+        out[table_name] = String(r.rows[0]?.h);
+      }
+      return out;
+    };
+    try {
+      // Postgres itself refuses writes on this session.
+      await expect(pool.query("UPDATE abs_sync_state SET updated_at = now()")).rejects.toMatchObject({ code: "25006" });
+      const before = await all();
+      const calls0 = historyCalls;
+      const report = await runRefreshDryRun({ db: roDb, source: src, config: cfg.readAbsTrackingConfig(ENV_AUTO), now: T, useBulk: true, checkHistory: true });
+      expect(await all()).toEqual(before); // every table, abs_* included
+      expect(historyCalls - calls0).toBe(1); // only the would-deliver order's history
+      expect(report.counts).toMatchObject({
+        openTotal: 6,
+        openInLookback: 6,
+        sweepComplete: true,
+        returnedBySweep: 5,
+        notReturnedBySweep: 1,
+        bulkAsked: 1,
+        bulkNotFound: 1,
+        unchanged: 1,
+        changed: 4,
+        transitions: { "NEW → DELIVERED": 3, "NEW → RETURNED_TO_SHIPPER": 1 },
+        decisions: {
+          "would_mark_delivered / delivered_amount_ok": 1,
+          "no_action / already_delivered": 1,
+          "alert / cod_mismatch": 1,
+          "needs_return_confirmation / returned_to_shipper": 1,
+        },
+        alreadyDeliveredOnWebsite: 1,
+        wouldAutoDeliver: 1,
+        ticksToApply: 1,
+      });
+      expect(report.wouldAutoDeliverOrders).toEqual([a.orderNumber]);
+      expect(report.alreadyDeliveredOrders).toEqual([b.orderNumber]);
+      expect(report.rows.find((r) => r.orderNumber === e.orderNumber)).toMatchObject({ absStatus: "RETURNED_TO_SHIPPER", websiteStatus: "shipped", live: "not_proposed" });
+      const text = formatDryRunSummary(report);
+      expect(text).toContain(`Would be marked Delivered automatically: 1 — #${a.orderNumber}`);
+      expect(text).not.toContain(a.phone);
+      expect(JSON.stringify(report)).not.toContain(a.awb);
+    } finally {
+      await pool.end();
+    }
+
+    // ── the real ticks do exactly that ──
+    await worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => T, log: () => {}, isLive: () => true });
+    const later = await worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => new Date(T.getTime() + HOUR), log: () => {}, isLive: () => true });
+    expect(later.live?.appliedOrders).toEqual([a.orderNumber]);
+    expect((await orderRow(a.id))?.status).toBe("delivered");
+    for (const o of [c, d, e, f]) expect((await orderRow(o.id))?.status).toBe("shipped");
+    expect((await statusLogs(b.id)).length).toBe(1); // only the person's change
+  });
+
   // ── Screen API ─────────────────────────────────────────────────────────
 
   it("tRPC: overview shows live health; Ready / Done / Undo / pause round-trip; non-admins refused", async () => {

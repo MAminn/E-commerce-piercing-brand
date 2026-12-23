@@ -344,12 +344,15 @@ export async function runAbsProbe(opts: ProbeOptions): Promise<ProbeReport> {
     const statuses: number[] = s1.status === null ? [] : [s1.status];
     const awb = samples[0];
     if (awb) {
+      // A 2xx whose body our parser rejects is NOT a pass: the poller could not use that endpoint.
+      const permOf = (x: Awaited<ReturnType<typeof attempt>>): number | string =>
+        !x.ok && x.status !== null && x.status >= 200 && x.status < 300 ? `${x.status} but the response did not match the expected shape` : (x.status ?? (x.ok ? 200 : x.kind));
       const a = await attempt(() => client.getShipment(awb));
-      perms["GET /api/v1/tracking/:awb"] = a.status ?? (a.ok ? 200 : (a as { kind: string }).kind);
+      perms["GET /api/v1/tracking/:awb"] = permOf(a);
       const h = await attempt(() => client.getHistory(awb));
-      perms["GET /api/v1/tracking/:awb/history"] = h.status ?? (h.ok ? 200 : (h as { kind: string }).kind);
+      perms["GET /api/v1/tracking/:awb/history"] = permOf(h);
       const b = await attempt(() => client.bulkTrack(samples.slice(0, 3)));
-      perms["POST /api/v1/tracking/bulk"] = b.status ?? (b.ok ? 200 : (b as { kind: string }).kind);
+      perms["POST /api/v1/tracking/bulk"] = permOf(b);
       for (const x of [a, h, b]) if (x.status !== null) statuses.push(x.status);
     } else {
       for (const ep of ["GET /api/v1/tracking/:awb", "GET /api/v1/tracking/:awb/history", "POST /api/v1/tracking/bulk"]) perms[ep] = "not tested (no AWB in the sample window)";
