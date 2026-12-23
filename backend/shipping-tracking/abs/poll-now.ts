@@ -38,6 +38,7 @@ export async function runPollNow(deps: PollNowDeps) {
     trigger: "manual",
     now,
     maxPages: MANUAL_MAX_PAGES,
+    refreshMaxPages: MANUAL_MAX_PAGES,
     fetchImpl: deps.fetchImpl,
     ...(deps.source !== undefined ? { source: deps.source } : {}),
     clientOptions: deps.clientOptions,
@@ -53,6 +54,7 @@ export async function runPollNow(deps: PollNowDeps) {
     linksReview: report.linksReview,
     decisionsNew: report.decisionsNew,
     recomputed: report.recomputed,
+    refresh: { candidates: report.refresh.candidates, rechecked: report.refresh.rechecked, updated: report.refresh.updated, failed: report.refresh.failed, notReached: report.refresh.notReached, notFound: report.refresh.notFound },
     error: report.error,
   };
   await auditPollNow(deps.db, deps.actor, summary, now());

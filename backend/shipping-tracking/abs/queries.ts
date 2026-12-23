@@ -8,7 +8,7 @@ import {
 } from "#root/shared/config/abs-tracking";
 import { absAuditLog, absOrderLink, absShipment, absSyncRun, absSyncState, order } from "#root/shared/database/drizzle/schema";
 import { getLiveOverview } from "./live";
-import { readSyncHealth } from "./live-monitor";
+import { STALE_OPEN_AFTER_MS, readSyncHealth } from "./live-monitor";
 import { phoneLast4, parseMoney } from "./normalize";
 import { pollNowCooldown } from "./review";
 
@@ -146,7 +146,7 @@ export async function getOverview(db: DatabaseClient | null, cfg: AbsTrackingCon
     .where(eq(absShipment.status, "UNKNOWN"))
     .groupBy(absShipment.statusRaw);
   const missing = await getMissingAwb(db, cfg, now);
-  const health = await readSyncHealth(db);
+  const health = await readSyncHealth(db, { now, staleOpenAfterMs: Math.max(STALE_OPEN_AFTER_MS, 3 * cfg.pollIntervalMs) });
   const live = mode === "live" ? await getLiveOverview(db, cfg, now) : null;
 
   const linksByState = Object.fromEntries(linkRows.map((r) => [r.state, Number(r.n)]));
@@ -187,7 +187,12 @@ export async function getOverview(db: DatabaseClient | null, cfg: AbsTrackingCon
     },
     unknownStatusLabels: unknown.map((u) => ({ label: (u.raw ?? "(empty)").slice(0, 60), count: Number(u.n) })),
     pollNow: { allowed: cooldown.allowed, nextAllowedAt: cooldown.nextAllowedAt },
-    health: { consecutiveFailures: health.consecutiveFailures, lastOkAt: health.lastOkAt },
+    health: {
+      consecutiveFailures: health.consecutiveFailures,
+      lastOkAt: health.lastOkAt,
+      openShipments: health.openShipments,
+      staleOpenShipments: health.staleOpenShipments,
+    },
     /** Live mode only (null in shadow). */
     live,
     /** 0072 present: "Done automatically" and Undo work (also after a rollback to shadow). */

@@ -67,6 +67,9 @@ function modeOf(o: Overview | null): { label: string; className: string; note: s
 /** Sync health problem worth a line in "Needs your attention" (null = healthy). */
 function syncProblem(o: OnOverview, now = new Date()): string | null {
   if (o.health.consecutiveFailures >= 3) return `The last ${o.health.consecutiveFailures} ABS checks failed. Nothing is marked Delivered while ABS cannot be read.`;
+  // Checks can succeed while known shipments are not being re-read (Dec 2026): say so.
+  const stale = o.health.staleOpenShipments ?? 0;
+  if (stale > 0) return `${stale} of ${o.health.openShipments ?? stale} open ABS shipment(s) were not re-checked in the last hour — their ABS status here may be out of date.`;
   const okAt = o.health.lastOkAt ? new Date(o.health.lastOkAt) : null;
   if (o.lastRun && (!okAt || now.getTime() - okAt.getTime() > HOUR_MS)) return `No successful ABS check since ${okAt ? ago(okAt) : "the start"}.`;
   return null;
@@ -193,7 +196,7 @@ function StatusBar({ overview, onPoll, polling, onPause, pausing }: { overview: 
         </div>
         {o && (
           <p className={`text-xs ${problem ? "text-red-700" : "text-muted-foreground"}`} data-testid="abs-health">
-            {problem ?? `Health: OK · last success ${ago(o.health.lastOkAt)}`}
+            {problem ?? `Health: OK · last success ${ago(o.health.lastOkAt)}${o.health.openShipments ? ` · ${o.health.openShipments} open shipment(s) re-checked` : ""}`}
           </p>
         )}
         {o?.live && (

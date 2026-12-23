@@ -399,4 +399,21 @@ describe("ABS tracking page", () => {
     expect(has(g, "The last 4 ABS checks failed")).toBe(true);
     expect(has(screen.getByTestId("abs-health"), "The last 4 ABS checks failed")).toBe(true);
   });
+
+  it("checks succeed but known shipments are not re-checked → the health line says so (not 'OK')", async () => {
+    setLive();
+    fixtures.overview = { ...liveOverview(), health: { consecutiveFailures: 0, lastOkAt: minutesAgo(3), openShipments: 25, staleOpenShipments: 17 } };
+    render(<AbsTrackingPage />);
+    const health = await screen.findByTestId("abs-health");
+    expect(has(health, "17 of 25 open ABS shipment(s) were not re-checked in the last hour")).toBe(true);
+    expect(has(health, "Health: OK")).toBe(false);
+    expect(has(screen.getByTestId("abs-sync-failing"), "17 of 25 open ABS shipment(s)")).toBe(true);
+  });
+
+  it("healthy: the health line counts the open shipments that were re-checked", async () => {
+    setLive();
+    fixtures.overview = { ...liveOverview(), health: { consecutiveFailures: 0, lastOkAt: minutesAgo(3), openShipments: 25, staleOpenShipments: 0 } };
+    render(<AbsTrackingPage />);
+    expect(has(await screen.findByTestId("abs-health"), "Health: OK · last success 3 min ago · 25 open shipment(s) re-checked")).toBe(true);
+  });
 });

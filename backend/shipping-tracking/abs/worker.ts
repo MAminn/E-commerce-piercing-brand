@@ -10,7 +10,7 @@ import { AbsApiError, createAbsClient, type AbsFetchLike, type ListChangedShipme
 import { liveConfigOf, runLivePass, type LivePassReport } from "./live";
 import { runLiveMonitoring } from "./live-monitor";
 import { loadCandidateOrders, matchShipment } from "./matcher";
-import type { HistoryEvent, ParsedListPage } from "./parse";
+import type { HistoryEvent, ParsedBulk, ParsedListPage } from "./parse";
 import { redact } from "./redact";
 import { decide, decisionDedupeKey } from "./rules";
 import {
@@ -18,7 +18,9 @@ import {
   createDryRunStore,
   type AbsStore,
   type ExistingLink,
+  shipmentFingerprint,
   type PlannedWrite,
+  type RefreshCandidate,
   type RunCounters,
   type RunOutcome,
   type RunTrigger,
@@ -38,6 +40,13 @@ import type { CanonicalStatus, NormalizedShipment } from "./types";
  *      page of a multi-page window;
  *   4. per shipment: upsert abs_shipment, append history, (re)match the link
  *      unless it is auto/confirmed/rejected, record the shadow decision;
+ *  4b. REFRESH (only after a complete window): every OPEN shipment we already
+ *      know (status not DELIVERED / RETURNED_TO_SHIPPER / CANCELED) that this
+ *      tick has not seen is re-checked at ABS — see refreshOpenShipments.
+ *      The window alone cannot do this: ABS's lastChangeDate is not
+ *      guaranteed to move into [watermark − overlap, now] when a shipment's
+ *      status changes, and before this pass such a shipment was never read
+ *      again (stale NEW while ABS said DELIVERED, Dec 2026);
  *   5. recompute decisions that changed without an ABS change: links a human
  *      changed on the review screen, and linked AWBs whose order status or
  *      total changed on the website (read-only on "order");
@@ -59,12 +68,66 @@ export const MAX_PAGES_PER_TICK = 50;
 /** AWBs recomputed per tick (human link changes first, then stale decisions). */
 export const RECOMPUTE_PER_TICK = 200;
 const PAGE_LIMIT = 100;
+/** Refresh pass (4b): open shipments re-checked per tick, oldest sighting first. */
+export const REFRESH_MAX_CANDIDATES = 2000;
+/** Refresh sweep: at most this many /shipments/list pages per tick. */
+export const REFRESH_MAX_PAGES = 20;
+/** The sweep covers shipments created at most this long ago; older open ones go to /tracking/bulk. */
+export const REFRESH_LOOKBACK_DAYS = 30;
+/** Margin before the oldest candidate's creation (ABS time-zone handling of the filter is unconfirmed). */
+export const REFRESH_MARGIN_MS = 86_400_000;
+/** /tracking/bulk fallback: AWBs per tick (100 per request). */
+export const BULK_REFRESH_MAX_PER_TICK = 500;
+const DAY_MS = 86_400_000;
+
+/** A shipment seen less than this long ago is not re-checked again (half the poll interval: every tick in practice). */
+export function refreshStaleAfterMs(config: Pick<AbsTrackingConfig, "pollIntervalMs">): number {
+  return Math.floor(config.pollIntervalMs / 2);
+}
+
+/** What the refresh pass (4b) did. Counts are AWBs. */
+export interface RefreshReport {
+  ran: boolean;
+  /** Why it did not run (window incomplete, offline replay, …). */
+  skippedReason: string | null;
+  /** Open known shipments due for a re-check. */
+  candidates: number;
+  /** ABS returned current data for them (list sweep or /tracking/bulk). */
+  rechecked: number;
+  /** …of which something changed and was re-processed. */
+  updated: number;
+  /** ABS answered, but did not include them. */
+  notFound: number;
+  /** An ABS call or their processing failed. */
+  failed: number;
+  /** Not attempted: page cap, per-tick bulk cap, time budget or shutdown. */
+  notReached: number;
+  pages: number;
+  bulkCalls: number;
+  error: string | null;
+}
+
+export function emptyRefreshReport(skippedReason: string | null = null): RefreshReport {
+  return { ran: false, skippedReason, candidates: 0, rechecked: 0, updated: 0, notFound: 0, failed: 0, notReached: 0, pages: 0, bulkCalls: 0, error: null };
+}
+
+/** Run-level problem text (stored in abs_sync_run.error, outcome `partial`), or null when the refresh fully worked. */
+export function refreshProblem(r: RefreshReport): string | null {
+  if (!r.ran || (r.failed === 0 && r.notReached === 0 && !r.error)) return null;
+  const parts = [`refresh: re-checked ${r.rechecked} of ${r.candidates} open shipment(s) (${r.updated} updated)`, `${r.failed} failed`, `${r.notReached} not reached`];
+  if (r.notFound) parts.push(`${r.notFound} not returned by ABS`);
+  return `${parts.join("; ")}${r.error ? ` — ${r.error}` : ""}`;
+}
+
+const fingerprintOf = (s: NormalizedShipment) => shipmentFingerprint({ ...s, underRevision: s.raw?.isUnderRevision });
 const DELIVERED_FAMILY: ReadonlySet<CanonicalStatus> = new Set(["DELIVERED", "PARTIALLY_DELIVERED", "DELIVERY_REVERTED"]);
 
 export interface ShipmentSource {
   listChangedShipments(input: ListChangedShipmentsInput): Promise<ParsedListPage>;
   /** GET /tracking/:awb/history — the live pass's fresh check. Absent → live never applies. */
   getHistory?(awb: string): Promise<HistoryEvent[]>;
+  /** POST /tracking/bulk — refresh fallback for open shipments the list sweep did not return. */
+  bulkTrack?(awbs: string[]): Promise<ParsedBulk>;
 }
 
 export interface TickLock {
@@ -96,6 +159,8 @@ export interface AbsTickDeps {
   clockMs?: () => number;
   /** Live pass on/off (default: effective mode is `live`). */
   isLive?: () => boolean;
+  /** Refresh sweep page cap (default REFRESH_MAX_PAGES; "Check ABS now" uses less). */
+  refreshMaxPages?: number;
 }
 
 /** Exponential failure backoff: interval × 2^(n−1), at most 1 h; a longer Retry-After wins (also ≤ 1 h). */
@@ -116,6 +181,8 @@ export interface AbsTickReport extends RunCounters {
   linksUnmatched: number;
   /** Decisions recomputed from stored shipments (step 5). */
   recomputed: number;
+  /** Step 4b: re-check of known open shipments. */
+  refresh: RefreshReport;
   /** Set when this run failed: scheduled ticks wait until then. */
   backoffUntil?: Date | null;
   error: string | null;
@@ -224,10 +291,13 @@ export async function runAbsTrackingTick(deps: AbsTickDeps): Promise<AbsTickRepo
     rowsSkipped: 0,
     linksUnmatched: 0,
     recomputed: 0,
+    refresh: emptyRefreshReport("not run"),
     error: null,
     planned: [],
     live: null,
   };
+  /** AWBs processed (or re-checked) in this tick: never processed twice. */
+  const seenThisTick = new Set<string>();
   const isLive = deps.isLive ?? (() => effectiveAbsTrackingMode() === "live");
   const finish = (store: AbsStore | null) => {
     Object.assign(report, counters);
@@ -338,6 +408,20 @@ export async function runAbsTrackingTick(deps: AbsTickDeps): Promise<AbsTickRepo
         if (more && !deps.keepWatermark) await store.setResume({ from, to, page, cursor });
       }
 
+      // Step 4b: re-check known open shipments, only after a complete window
+      // (a catch-up window re-reads everything anyway).
+      if (deps.keepWatermark) report.refresh = emptyRefreshReport("offline replay");
+      else if (outcome !== "ok") report.refresh = emptyRefreshReport("window incomplete");
+      else if (pageDeps.shouldStop?.()) report.refresh = emptyRefreshReport(stopReason());
+      else {
+        try {
+          report.refresh = await refreshOpenShipments(store, pageDeps, source, now, log, scrub);
+        } catch (err) {
+          report.refresh = { ...emptyRefreshReport(), ran: true, error: scrub(err) };
+          log(`[ABS tracking] refresh failed: ${report.refresh.error}`);
+        }
+      }
+
       // Step 5 runs even when ABS failed: it only needs stored data.
       if (!pageDeps.shouldStop?.()) shipmentErrors += await recomputeDecisions(store, pageDeps, now, log, scrub);
 
@@ -366,6 +450,13 @@ export async function runAbsTrackingTick(deps: AbsTickDeps): Promise<AbsTickRepo
         error = `${shipmentErrors} shipment(s) failed to process; watermark kept`;
       }
       if (outcome === "ok" && !deps.keepWatermark) await store.setWatermark(to);
+      // The window was complete (watermark moved) but known shipments were not
+      // all re-checked: the run is NOT healthy — say so instead of "ok".
+      const refreshIssue = refreshProblem(report.refresh);
+      if (refreshIssue) {
+        if (outcome === "ok") outcome = "partial";
+        error = error ? `${error}; ${refreshIssue}` : refreshIssue;
+      }
       report.outcome = outcome;
       report.error = error;
       Object.assign(report, counters);
@@ -410,6 +501,7 @@ export async function runAbsTrackingTick(deps: AbsTickDeps): Promise<AbsTickRepo
     const { shipments, links } = await st.loadExisting(rows.map((r) => r.awb));
     for (const s of rows) {
       if (d.shouldStop?.()) return { errors, stopped: true };
+      seenThisTick.add(s.awb);
       counters.shipmentsSeen++;
       try {
         const at = clock();
@@ -443,6 +535,170 @@ export async function runAbsTrackingTick(deps: AbsTickDeps): Promise<AbsTickRepo
       }
     }
     return { errors, stopped: false };
+  }
+
+  /**
+   * Step 4b. Every open known shipment not seen in this tick (and not in the
+   * last refreshStaleAfterMs) is re-checked:
+   *   a. LIST SWEEP: POST /shipments/list with lastChangeDate from the oldest
+   *      candidate's creation (− 1 day margin, ≤ REFRESH_LOOKBACK_DAYS) to
+   *      now. A shipment's last change can never be before its creation, so
+   *      whatever ABS means by lastChangeDate, every candidate created in that
+   *      range is in this result. Same endpoint, same full rows (status, cash,
+   *      collectedCash, deliveryDate, isUnderRevision) as the window, so the
+   *      decision and the live writer see exactly what they always see. Rows
+   *      that changed (or are new to us) go through processPage; unchanged
+   *      known rows only get last_seen_at bumped (one UPDATE per page).
+   *      Stops as soon as every candidate was found.
+   *   b. BULK FALLBACK: candidates the sweep did not return (older than the
+   *      lookback, page cap, list failure) → POST /tracking/bulk, 100 AWBs per
+   *      request. Gives status only: a changed status is stored (money fields
+   *      kept), so a DELIVERED found here waits for a person in live mode
+   *      (rule 7 needs collectedCash) — never applied on status alone.
+   * Requests go through the same sequential, rate-spaced client as the window.
+   */
+  async function refreshOpenShipments(
+    st: AbsStore,
+    d: AbsTickDeps,
+    src: ShipmentSource,
+    clock: () => Date,
+    logLine: (m: string) => void,
+    redactFn: (v: unknown) => string,
+  ): Promise<RefreshReport> {
+    const r: RefreshReport = { ...emptyRefreshReport(), ran: true };
+    const tickNow = clock();
+    const staleBefore = new Date(tickNow.getTime() - refreshStaleAfterMs(d.config));
+    const cands = (await st.listRefreshCandidates(staleBefore, REFRESH_MAX_CANDIDATES)).filter((c) => !seenThisTick.has(c.awb));
+    r.candidates = cands.length;
+    if (cands.length === 0) return r;
+    const pending = new Map<string, RefreshCandidate>(cands.map((c) => [c.awb, c]));
+    const floor = tickNow.getTime() - REFRESH_LOOKBACK_DAYS * DAY_MS;
+    const inSweep = cands.filter((c) => c.since.getTime() >= floor);
+    const addError = (what: string, err: unknown) => {
+      r.error = `${r.error ? `${r.error}; ` : ""}${what}: ${redactFn(err)}`.slice(0, 300);
+    };
+    let sweepComplete = inSweep.length === 0;
+    let sweepFailed = false;
+    let stopped = false;
+
+    // a. list sweep
+    if (inSweep.length > 0) {
+      const oldest = Math.min(...inSweep.map((c) => c.since.getTime()));
+      const from = new Date(Math.max(oldest, floor) - REFRESH_MARGIN_MS);
+      const maxPages = d.refreshMaxPages ?? REFRESH_MAX_PAGES;
+      let cursor: string | null = null;
+      let page = 1;
+      while (r.pages < maxPages) {
+        if (d.shouldStop?.()) {
+          stopped = true;
+          break;
+        }
+        let res: ParsedListPage;
+        try {
+          res = await src.listChangedShipments({ from, to: tickNow, cursor, page, limit: PAGE_LIMIT });
+        } catch (err) {
+          sweepFailed = true;
+          addError("list", err);
+          break;
+        }
+        r.pages++;
+        const rows = res.rows.filter((s) => !seenThisTick.has(s.awb));
+        const stored = await st.loadFingerprints(rows.map((s) => s.awb));
+        const toProcess: NormalizedShipment[] = [];
+        const toTouch: string[] = [];
+        for (const s of rows) {
+          seenThisTick.add(s.awb);
+          const fp = stored.get(s.awb);
+          const changed = fp === undefined || fp !== fingerprintOf(s);
+          if (changed) toProcess.push(s);
+          else toTouch.push(s.awb);
+          if (pending.delete(s.awb)) {
+            r.rechecked++;
+            if (changed) r.updated++;
+          }
+        }
+        await st.touchShipments(toTouch, clock());
+        const out = await processPage(st, d, toProcess, clock, logLine, redactFn);
+        r.failed += out.errors;
+        if (out.stopped) {
+          stopped = true;
+          break;
+        }
+        if (!res.hasMore || pending.size === 0) {
+          sweepComplete = true;
+          break;
+        }
+        if (res.nextCursor) {
+          cursor = res.nextCursor;
+        } else {
+          cursor = null;
+          page++;
+        }
+      }
+    }
+
+    // b. /tracking/bulk for what the sweep did not return
+    const bulkAttempted = new Set<string>();
+    let bulkFailed = false;
+    const bulkTrack = src.bulkTrack?.bind(src);
+    if (pending.size > 0 && bulkTrack && !stopped) {
+      const batch = [...pending.keys()].slice(0, BULK_REFRESH_MAX_PER_TICK);
+      for (let i = 0; i < batch.length; i += 100) {
+        if (d.shouldStop?.()) {
+          stopped = true;
+          break;
+        }
+        const chunk = batch.slice(i, i + 100);
+        r.bulkCalls++;
+        let parsed: ParsedBulk;
+        try {
+          parsed = await bulkTrack(chunk);
+        } catch (err) {
+          bulkFailed = true;
+          addError("bulk", err);
+          break;
+        }
+        for (const a of chunk) bulkAttempted.add(a);
+        const found = parsed.found.filter((f) => pending.has(f.awb));
+        const stored = await st.loadStoredShipments(found.map((f) => f.awb));
+        const { links } = await st.loadExisting([...stored.keys()]);
+        const toTouch: string[] = [];
+        for (const f of found) {
+          const s = stored.get(f.awb);
+          // UNKNOWN = ABS answered with a status we cannot read: not re-checked.
+          if (!s || f.status === "UNKNOWN") continue;
+          pending.delete(f.awb);
+          r.rechecked++;
+          seenThisTick.add(f.awb);
+          if (f.status === s.status) {
+            toTouch.push(f.awb);
+            continue;
+          }
+          try {
+            const at = clock();
+            await st.applyTrackedStatus(f.awb, f.status, f.statusRaw, at);
+            const lastEvent = [...f.history].reverse().find((e) => e.status === f.status);
+            await st.insertHistory(f.awb, f.status, f.statusRaw, DELIVERED_FAMILY.has(f.status) ? (lastEvent?.occurredAt ?? null) : null, "bulk", at);
+            counters.shipmentsChanged++;
+            r.updated++;
+            if (await recordDecision(st, d.config.codToleranceEgp, { ...s, status: f.status, statusRaw: f.statusRaw }, links.get(f.awb) ?? null, at)) counters.decisionsNew++;
+          } catch (err) {
+            r.failed++;
+            logLine(`[ABS tracking] refresh …${f.awb.slice(-4)} failed: ${redactFn(err)}`);
+          }
+        }
+        await st.touchShipments(toTouch, clock());
+      }
+    }
+
+    for (const c of pending.values()) {
+      const swept = c.since.getTime() >= floor;
+      if (bulkAttempted.has(c.awb)) r.notFound++;
+      else if (bulkFailed || (sweepFailed && !bulkTrack && swept)) r.failed++;
+      else if (!bulkTrack && swept && sweepComplete) r.notFound++;
+      else r.notReached++;
+    }
+    return r;
   }
 
   /** Step 5. Returns the number of AWBs that failed. */
@@ -527,7 +783,9 @@ export function startAbsTrackingWorker(opts: StartAbsWorkerOptions): AbsTracking
         log.info(`[ABS live] applied=${report.live.applied} ready=${report.live.ready} skipped=${report.live.skipped} failed=${report.live.failed}${report.live.capHit ? " (daily cap reached)" : ""}`);
       }
       if (report.outcome !== lastOutcome || (report.outcome !== "ok" && report.outcome !== "skipped_backoff")) {
-        const summary = `outcome=${report.outcome} pages=${report.pages} seen=${report.shipmentsSeen} changed=${report.shipmentsChanged} auto=${report.linksAuto} review=${report.linksReview} newDecisions=${report.decisionsNew}`;
+        const rf = report.refresh;
+        const refreshed = rf.ran ? ` refresh=${rf.rechecked}/${rf.candidates} updated=${rf.updated} failed=${rf.failed} notReached=${rf.notReached} notFound=${rf.notFound}` : "";
+        const summary = `outcome=${report.outcome} pages=${report.pages} seen=${report.shipmentsSeen} changed=${report.shipmentsChanged} auto=${report.linksAuto} review=${report.linksReview} newDecisions=${report.decisionsNew}${refreshed}`;
         (report.outcome === "ok" || report.outcome === "skipped_locked" || report.outcome === "skipped_backoff" ? log.info : log.warn)(
           `[ABS tracking] tick ${summary}${report.error ? ` error=${report.error}` : ""}`,
         );

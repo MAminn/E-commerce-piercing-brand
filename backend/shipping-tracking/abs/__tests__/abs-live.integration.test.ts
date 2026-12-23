@@ -760,6 +760,177 @@ describeIfDb("ABS Live — automatic Delivered (integration)", () => {
     await expect(db.transaction((tx) => core.applyOrderStatusChange(tx, { orderId: "0192c1f0-0000-7000-8000-000000000001", newStatus: "delivered", actor: { kind: "system", note: "[ABS auto] x" } }))).rejects.toMatchObject({ _tag: "OrderNotFound" });
   });
 
+  // ── Refresh of known open shipments (stale-status bug, Dec 2026) ────────
+
+  /**
+   * ABS's lastChangeDate for a shipment does not (reliably) move into the
+   * poll window when its status changes: production kept AWB 14180711 as NEW
+   * (seen 9 Dec) while ABS said DELIVERED with 855 collected (22 Dec). The
+   * fake source reproduces that: the normal window [watermark − 30 min, now]
+   * never returns the known shipment again; only a request reaching back to
+   * its creation (the refresh sweep) does.
+   */
+  const staleSource = (o: { windowRows: () => Shipment[]; sweepRows: () => Shipment[]; sweepBefore: Date }, asked: Array<{ from: Date; to: Date }> = []) => ({
+    listChangedShipments: async (i: { from: Date; to: Date }) => {
+      asked.push({ from: i.from, to: i.to });
+      const rows = i.from.getTime() < o.sweepBefore.getTime() ? o.sweepRows() : o.windowRows();
+      return { rows, skipped: 0, hasMore: false, nextCursor: null };
+    },
+    getHistory: async (awb: string) => {
+      historyCalls++;
+      return await historyFor(awb);
+    },
+  });
+
+  /** The poller has been running: the window starts at the watermark (not the backfill date). */
+  const seedWatermark = async (at: Date) => {
+    await db.insert(schema.absSyncState).values({ id: 1, watermark: at });
+  };
+
+  it("stale known shipment: NEW here, DELIVERED at ABS with the matching amount → the refresh updates it, decides would_mark_delivered, and live marks the order Delivered", async () => {
+    const o = await createOrder({ total: 855 });
+    const T = new Date();
+    await seedWatermark(new Date(T.getTime() - 4 * HOUR));
+    const created = new Date(T.getTime() - DAY);
+    const asNew = shipment(o, { status: "NEW", statusRaw: "NEW", lastEventCode: "SHP_CRTD", collectedCash: null, deliveryDate: null, absCreatedAt: created, raw: { awb: o.awb, isUnderRevision: false, status: "NEW" } });
+    const asDelivered = shipment(o, { absCreatedAt: created, deliveryDate: new Date(T.getTime() - 2 * HOUR), collectedCash: 855, cash: 855 });
+    let windowRows: Shipment[] = [asNew];
+    const asked: Array<{ from: Date; to: Date }> = [];
+    const src = staleSource({ windowRows: () => windowRows, sweepRows: () => [asDelivered], sweepBefore: new Date(T.getTime() - 12 * HOUR) }, asked);
+    const run = (at: Date) => worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => at, log: () => {}, isLive: () => true });
+
+    // Tick 1 (T − 3 h): first sighting, NEW → no_action / not_picked_up (what production showed).
+    const first = await run(new Date(T.getTime() - 3 * HOUR));
+    expect(first.outcome).toBe("ok");
+    expect(first.refresh).toMatchObject({ ran: true, candidates: 0 });
+    const [d1] = await db.select().from(schema.absTrackingDecision).where(eq(schema.absTrackingDecision.awb, o.awb));
+    expect(d1).toMatchObject({ shipmentStatus: "NEW", decision: "no_action", reasonCode: "not_picked_up" });
+
+    // From now on ABS's lastChangeDate keeps the shipment out of the window.
+    windowRows = [];
+    asked.length = 0;
+
+    // Tick 2 (T − 1 h): the window is empty; the refresh re-reads the open shipment.
+    const second = await run(new Date(T.getTime() - HOUR));
+    expect(second.outcome).toBe("ok");
+    expect(second.error).toBeNull();
+    expect(second.refresh).toMatchObject({ ran: true, candidates: 1, rechecked: 1, updated: 1, failed: 0, notReached: 0, notFound: 0, pages: 1 });
+    expect(asked).toHaveLength(2); // window + one sweep page
+    // The sweep reaches back before the shipment's creation; the window did not.
+    expect(asked[1]?.from.getTime()).toBeLessThanOrEqual(created.getTime());
+    expect(asked[0]?.from.getTime()).toBeGreaterThan(created.getTime());
+    const [s2] = await db.select().from(schema.absShipment).where(eq(schema.absShipment.awb, o.awb));
+    expect(s2).toMatchObject({ status: "DELIVERED", collectedCash: "855.00" });
+    expect(s2?.statusChangedAt.getTime()).toBe(T.getTime() - HOUR);
+    const latest = (await db.execute(sql`SELECT decision, reason_code FROM abs_tracking_decision WHERE awb = ${o.awb} ORDER BY last_seen_at DESC, created_at DESC LIMIT 1`)) as unknown as { rows: Array<{ decision: string; reason_code: string }> };
+    expect(latest.rows[0]).toEqual({ decision: "would_mark_delivered", reason_code: "delivered_amount_ok" });
+    // First sighting of DELIVERED: the live pass waits out the settle window.
+    expect(second.live).toMatchObject({ ran: true, applied: 0 });
+    expect((await orderRow(o.id))?.status).toBe("shipped");
+
+    // Tick 3 (T): settled → applied exactly once. DELIVERED is terminal: no more refresh for it.
+    const third = await run(T);
+    expect(third.refresh).toMatchObject({ ran: true, candidates: 0 });
+    expect(third.live).toMatchObject({ ran: true, applied: 1, appliedOrders: [o.orderNumber] });
+    expect((await orderRow(o.id))?.status).toBe("delivered");
+    expect(await statusLogs(o.id)).toHaveLength(1);
+  });
+
+  it("refresh: unchanged rows are not re-processed (only last_seen_at moves); terminal shipments are not candidates", async () => {
+    const open = await createOrder();
+    const done = await createOrder();
+    const T = new Date();
+    await seedWatermark(new Date(T.getTime() - 4 * HOUR));
+    const created = new Date(T.getTime() - DAY);
+    const inTransit = shipment(open, { status: "IN_TRANSIT", statusRaw: "IN_TRANSIT", lastEventCode: null, collectedCash: null, deliveryDate: null, absCreatedAt: created, raw: { awb: open.awb, isUnderRevision: false } });
+    const delivered = shipment(done, { absCreatedAt: created });
+    let windowRows: Shipment[] = [inTransit, delivered];
+    const src = staleSource({ windowRows: () => windowRows, sweepRows: () => [inTransit, delivered], sweepBefore: new Date(T.getTime() - 12 * HOUR) });
+    const run = (at: Date) => worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => at, log: () => {}, isLive: () => false });
+    await run(new Date(T.getTime() - 2 * HOUR));
+    windowRows = [];
+    const decisionsBefore = await db.select().from(schema.absTrackingDecision);
+    const r = await run(T);
+    expect(r.outcome).toBe("ok");
+    expect(r.refresh).toMatchObject({ candidates: 1, rechecked: 1, updated: 0 });
+    const ships = await db.select().from(schema.absShipment);
+    const byAwb = new Map(ships.map((s) => [s.awb, s]));
+    expect(byAwb.get(open.awb)?.lastSeenAt.getTime()).toBe(T.getTime());
+    expect(byAwb.get(open.awb)?.statusChangedAt.getTime()).toBe(T.getTime() - 2 * HOUR);
+    // The delivered one is not a candidate; the sweep saw it unchanged: no status change recorded.
+    expect(byAwb.get(done.awb)?.statusChangedAt.getTime()).toBe(T.getTime() - 2 * HOUR);
+    expect(byAwb.get(done.awb)?.status).toBe("DELIVERED");
+    // Unchanged → no decision row touched.
+    const decisionsAfter = await db.select().from(schema.absTrackingDecision);
+    expect(decisionsAfter.map((d) => [d.id, d.seenCount]).sort()).toEqual(decisionsBefore.map((d) => [d.id, d.seenCount]).sort());
+  });
+
+  it("a failing refresh is NOT a healthy run: partial with 'N failed', the watermark still moves, and health counts the stale open shipment", async () => {
+    const o = await createOrder();
+    const T = new Date();
+    await seedWatermark(new Date(T.getTime() - 4 * HOUR));
+    const created = new Date(T.getTime() - DAY);
+    const asNew = shipment(o, { status: "NEW", statusRaw: "NEW", lastEventCode: null, collectedCash: null, deliveryDate: null, absCreatedAt: created });
+    let windowRows: Shipment[] = [asNew];
+    const sweepBefore = new Date(T.getTime() - 12 * HOUR);
+    const src = {
+      listChangedShipments: async (i: { from: Date }) => {
+        if (i.from.getTime() < sweepBefore.getTime()) throw new Error("ABS POST /api/v1/shipments/list failed: http 403 forbidden");
+        return { rows: windowRows, skipped: 0, hasMore: false, nextCursor: null };
+      },
+    };
+    const run = (at: Date) => worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => at, log: () => {}, isLive: () => false });
+    await run(new Date(T.getTime() - 3 * HOUR));
+    windowRows = [];
+    const r = await run(T);
+    expect(r.outcome).toBe("partial");
+    expect(r.refresh).toMatchObject({ ran: true, candidates: 1, rechecked: 0, failed: 1 });
+    expect(r.error).toMatch(/^refresh: re-checked 0 of 1 open shipment\(s\) \(0 updated\); 1 failed; 0 not reached — list: .*http 403/);
+    const [run2] = await db.select().from(schema.absSyncRun).where(eq(schema.absSyncRun.id, r.runId as string));
+    expect(run2).toMatchObject({ outcome: "partial" });
+    expect(run2?.error).toMatch(/1 failed/);
+    // The window itself was complete: the watermark moved (new shipments keep coming in).
+    const [st] = await db.select().from(schema.absSyncState);
+    expect(st?.watermark?.getTime()).toBe(T.getTime());
+    // Health: one open shipment, not re-read for 3 h.
+    const { readSyncHealth } = await import("../live-monitor");
+    const h = await readSyncHealth(db, { now: T });
+    expect(h).toMatchObject({ openShipments: 1, staleOpenShipments: 1 });
+    expect((await readSyncHealth(db, { now: new Date(T.getTime() - 3 * HOUR + 60_000) })).staleOpenShipments).toBe(0);
+  });
+
+  it("bulk fallback: an open shipment the sweep does not return is re-checked through /tracking/bulk (status only; money kept)", async () => {
+    const o = await createOrder();
+    const T = new Date();
+    await seedWatermark(new Date(T.getTime() - 4 * HOUR));
+    const created = new Date(T.getTime() - DAY);
+    const inTransit = shipment(o, { status: "IN_TRANSIT", statusRaw: "IN_TRANSIT", lastEventCode: null, collectedCash: null, deliveryDate: null, absCreatedAt: created });
+    let windowRows: Shipment[] = [inTransit];
+    const bulkAsked: string[][] = [];
+    const src = {
+      ...staleSource({ windowRows: () => windowRows, sweepRows: () => [], sweepBefore: new Date(T.getTime() - 12 * HOUR) }),
+      bulkTrack: async (awbs: string[]) => {
+        bulkAsked.push(awbs);
+        return {
+          found: [{ awb: o.awb, reference: null, status: "OUT_FOR_DELIVERY" as const, statusRaw: "Out for delivery", consigneePhoneNorm: null, history: [] }],
+          notFound: [],
+          skipped: 0,
+        };
+      },
+    };
+    const run = (at: Date) => worker.runAbsTrackingTick({ db, config: cfg.readAbsTrackingConfig(ENV_AUTO), source: src, now: () => at, log: () => {}, isLive: () => false });
+    await run(new Date(T.getTime() - 3 * HOUR));
+    windowRows = [];
+    const r = await run(T);
+    expect(r.outcome).toBe("ok");
+    expect(bulkAsked).toEqual([[o.awb]]);
+    expect(r.refresh).toMatchObject({ candidates: 1, rechecked: 1, updated: 1, bulkCalls: 1, failed: 0 });
+    const [s] = await db.select().from(schema.absShipment).where(eq(schema.absShipment.awb, o.awb));
+    expect(s).toMatchObject({ status: "OUT_FOR_DELIVERY", statusRaw: "Out for delivery", cash: "450.00", collectedCash: null });
+    const hist = await db.select().from(schema.absShipmentStatusHistory).where(eq(schema.absShipmentStatusHistory.awb, o.awb));
+    expect(hist.map((h) => `${h.status}/${h.source}`).sort()).toEqual(["IN_TRANSIT/poll", "OUT_FOR_DELIVERY/bulk"]);
+  });
+
   // ── Screen API ─────────────────────────────────────────────────────────
 
   it("tRPC: overview shows live health; Ready / Done / Undo / pause round-trip; non-admins refused", async () => {

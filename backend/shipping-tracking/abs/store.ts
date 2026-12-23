@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, lte, notInArray, sql } from "drizzle-orm";
 import type { DatabaseClient } from "#root/shared/database/drizzle/db";
 import {
   absOrderLink,
@@ -91,6 +91,37 @@ export interface RunCounters {
   linksReview: number;
   decisionsNew: number;
 }
+/**
+ * ABS statuses after which a shipment is no longer re-checked by the refresh
+ * pass (worker.ts step 4b). Everything else is "open".
+ */
+export const REFRESH_TERMINAL_STATUSES: readonly CanonicalStatus[] = ["DELIVERED", "RETURNED_TO_SHIPPER", "CANCELED"];
+
+/** An open shipment the refresh pass should re-check. */
+export interface RefreshCandidate {
+  awb: string;
+  /** ABS createdAt, else our first sighting: ABS's lastChangeDate cannot be earlier. */
+  since: Date;
+}
+
+/**
+ * The fields whose change at ABS matters to the rule engine and the live
+ * writer. Two equal fingerprints = nothing to re-process (only last_seen_at
+ * is bumped).
+ */
+export function shipmentFingerprint(v: {
+  status: string;
+  statusRaw: string | null;
+  lastEventCode: string | null;
+  cash: number | null;
+  collectedCash: number | null;
+  deliveryDate: Date | null;
+  underRevision: unknown;
+}): string {
+  const under = v.underRevision === undefined || v.underRevision === null ? null : String(v.underRevision);
+  return JSON.stringify([v.status, v.statusRaw, v.lastEventCode, money(v.cash), money(v.collectedCash), v.deliveryDate?.getTime() ?? null, under]);
+}
+
 export interface PlannedWrite {
   table: string;
   op: "insert" | "upsert" | "update";
@@ -126,6 +157,20 @@ export interface AbsStore {
    * has now. SELECT only (joins "order" read-only).
    */
   listRecompute(limit: number): Promise<RecomputeItem[]>;
+  /**
+   * Open shipments (status not in REFRESH_TERMINAL_STATUSES) last seen before
+   * `staleBefore`, least recently seen first. SELECT only.
+   */
+  listRefreshCandidates(staleBefore: Date, limit: number): Promise<RefreshCandidate[]>;
+  /** shipmentFingerprint of each stored row (absent = not stored yet). */
+  loadFingerprints(awbs: string[]): Promise<Map<string, string>>;
+  /** Re-checked at ABS and unchanged: bump last_seen_at only. */
+  touchShipments(awbs: string[], now: Date): Promise<void>;
+  /**
+   * A status read from /tracking/bulk (no money fields there): set status,
+   * status_raw, status_changed_at and last_seen_at; everything else is kept.
+   */
+  applyTrackedStatus(awb: string, status: CanonicalStatus, statusRaw: string | null, now: Date): Promise<void>;
   loadStoredShipments(awbs: string[]): Promise<Map<string, StoredShipment>>;
   /** Clears the flag only if nobody re-flagged the link since it was read. */
   clearRecompute(awb: string, flaggedAt: Date): Promise<void>;
@@ -237,6 +282,40 @@ async function readCommon(db: DatabaseClient) {
         LIMIT ${room}
       `)) as unknown as { rows: Array<{ awb: string }> };
       return [...flagged, ...stale.rows.map((r) => ({ awb: r.awb, flaggedAt: null }))];
+    },
+    async listRefreshCandidates(staleBefore: Date, limit: number): Promise<RefreshCandidate[]> {
+      const rows = await db
+        .select({ awb: absShipment.awb, absCreatedAt: absShipment.absCreatedAt, firstSeenAt: absShipment.firstSeenAt })
+        .from(absShipment)
+        .where(and(notInArray(absShipment.status, [...REFRESH_TERMINAL_STATUSES]), lt(absShipment.lastSeenAt, staleBefore)))
+        .orderBy(asc(absShipment.lastSeenAt), asc(absShipment.awb))
+        .limit(limit);
+      return rows.map((r) => {
+        // The earlier of the two: a shipment's last change at ABS is never before either.
+        const since = r.absCreatedAt && r.absCreatedAt.getTime() < r.firstSeenAt.getTime() ? r.absCreatedAt : r.firstSeenAt;
+        return { awb: r.awb, since };
+      });
+    },
+    async loadFingerprints(awbs: string[]): Promise<Map<string, string>> {
+      const out = new Map<string, string>();
+      if (awbs.length === 0) return out;
+      const rows = await db
+        .select({
+          awb: absShipment.awb,
+          status: absShipment.status,
+          statusRaw: absShipment.statusRaw,
+          lastEventCode: absShipment.lastEventCode,
+          cash: absShipment.cash,
+          collectedCash: absShipment.collectedCash,
+          deliveryDate: absShipment.deliveryDate,
+          underRevision: sql<unknown>`${absShipment.raw} -> 'isUnderRevision'`,
+        })
+        .from(absShipment)
+        .where(inArray(absShipment.awb, awbs));
+      for (const r of rows) {
+        out.set(r.awb, shipmentFingerprint({ ...r, cash: parseMoney(r.cash), collectedCash: parseMoney(r.collectedCash) }));
+      }
+      return out;
     },
     async loadStoredShipments(awbs: string[]): Promise<Map<string, StoredShipment>> {
       const out = new Map<string, StoredShipment>();
@@ -405,6 +484,13 @@ export async function createDbStore(db: DatabaseClient, opts: { decisionMode?: "
         .returning({ inserted: sql<boolean>`(xmax = 0)` });
       return res?.inserted === true;
     },
+    async touchShipments(awbs, now) {
+      if (awbs.length === 0) return;
+      await db.update(absShipment).set({ lastSeenAt: now }).where(inArray(absShipment.awb, awbs));
+    },
+    async applyTrackedStatus(awb, status, statusRaw, now) {
+      await db.update(absShipment).set({ status, statusRaw, statusChangedAt: now, lastSeenAt: now }).where(eq(absShipment.awb, awb));
+    },
     async clearRecompute(awb, flaggedAt) {
       await db
         .update(absOrderLink)
@@ -481,6 +567,12 @@ export async function createDryRunStore(db: DatabaseClient): Promise<AbsStore> {
       seenDecisionKeys.add(row.dedupeKey);
       plan.push({ table: "abs_tracking_decision", op: inserted ? "insert" : "update", key: row.dedupeKey, summary: { decision: row.decision, reason: row.reasonCode } });
       return inserted;
+    },
+    async touchShipments(awbs) {
+      if (awbs.length) plan.push({ table: "abs_shipment", op: "update", key: `${awbs.length} awb(s)`, summary: { lastSeenAt: "now" } });
+    },
+    async applyTrackedStatus(awb, status) {
+      plan.push({ table: "abs_shipment", op: "update", key: awb, summary: { status, source: "bulk" } });
     },
     async clearRecompute(awb) {
       plan.push({ table: "abs_order_link", op: "update", key: awb, summary: { recomputeRequestedAt: null } });

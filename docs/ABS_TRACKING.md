@@ -116,6 +116,34 @@ readiness) is shown in the screen's status bar via `absTracking.overview`.
    (`confirmed` / `rejected` are never touched; an AWB a human has touched is
    never auto-linked again — the matcher may only propose); record the shadow
    decision by `dedupe_key`.
+5b. **Refresh of known open shipments** (only after a complete window; added
+   23 Dec 2026). The window alone does not keep known shipments current:
+   ABS's `lastChangeDate` is not guaranteed to move into `[watermark −
+   overlap, now]` when a status changes, and before this step such a shipment
+   was never read again (production kept AWBs NEW while ABS said DELIVERED).
+   Every shipment whose stored status is not `DELIVERED` /
+   `RETURNED_TO_SHIPPER` / `CANCELED`, not seen in this tick and not in the
+   last half poll interval (≤ 2000 per tick, least recently seen first), is
+   re-checked:
+   - **List sweep:** `POST /shipments/list` with `lastChangeDateFrom` = the
+     oldest candidate's creation − 1 day (at most 30 days back) and
+     `lastChangeDateTo` = now; ≤ 20 pages (5 for "Check ABS now"); stops once
+     every candidate was found. A shipment's last change is never before its
+     creation, so every candidate created in that range is returned
+     whatever `lastChangeDate` means. Changed rows (status, raw status, event
+     code, cash, collected, delivery date, `isUnderRevision`) and rows new to
+     us go through step 5; unchanged rows only get `last_seen_at`.
+   - **Bulk fallback:** what the sweep did not return (older than 30 days,
+     page cap, list failure) → `POST /tracking/bulk`, 100 AWBs per request,
+     ≤ 500 per tick. Status only: a changed status is stored with the money
+     fields kept, so a DELIVERED found this way is never applied
+     automatically (rule 7 needs `collectedCash`) — it waits for a person.
+   - **Health:** if a refresh call failed or candidates were not reached, the
+     run is stored as `partial` with `refresh: re-checked N of M open
+     shipment(s) (U updated); F failed; R not reached …` in `error` (the
+     watermark still moves: the window was complete). The status bar's health
+     line turns red when any open shipment was not re-read from ABS for an
+     hour ("N of M open ABS shipment(s) were not re-checked …").
 6. **Recompute pass** (up to 200 AWBs, from stored data, even if ABS failed):
    links a human changed on the screen (`recompute_requested_at`), and linked
    AWBs whose latest decision saw a different website status or total than

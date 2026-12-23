@@ -6,6 +6,7 @@ import type { EmailServiceInterface } from "#root/shared/email/service";
 import { parseNotificationEmails, ORDER_NOTIFICATION_EMAILS_ENV } from "#root/backend/orders/order-emails/notification-recipients";
 import { ATTENTION_REASONS, cairoDay, cairoHour } from "./live-rules";
 import type { LivePassReport } from "./live";
+import { REFRESH_TERMINAL_STATUSES } from "./store";
 
 /**
  * ABS Live monitoring: deduped alert emails and the 09:00 Cairo digest, sent
@@ -116,9 +117,18 @@ export interface SyncHealth {
   /** First stored run ever (no alert for "no success in 60 min" before the poller has run that long). */
   firstRunAt: Date | null;
   unknownStatuses: number;
+  /** Known shipments ABS has not finished with (status not DELIVERED / RETURNED_TO_SHIPPER / CANCELED). */
+  openShipments: number;
+  /** …of which not re-read from ABS within `staleOpenAfterMs`: their status here may be out of date. */
+  staleOpenShipments: number;
 }
 
-export async function readSyncHealth(q: Q): Promise<SyncHealth> {
+/** An open shipment not re-read from ABS for this long counts as stale in the health line. */
+export const STALE_OPEN_AFTER_MS = 60 * 60_000;
+
+export async function readSyncHealth(q: Q, opts: { now?: Date; staleOpenAfterMs?: number } = {}): Promise<SyncHealth> {
+  const staleBefore = new Date((opts.now ?? new Date()).getTime() - (opts.staleOpenAfterMs ?? STALE_OPEN_AFTER_MS)).toISOString();
+  const open = sql`status NOT IN (${sql.join(REFRESH_TERMINAL_STATUSES.map((st) => sql`${st}`), sql`, `)})`;
   const recent = await rows<{ outcome: string | null }>(
     q,
     sql`SELECT outcome FROM abs_sync_run WHERE outcome IS NOT NULL AND outcome NOT LIKE 'skipped%' ORDER BY started_at DESC LIMIT 20`,
@@ -132,10 +142,19 @@ export async function readSyncHealth(q: Q): Promise<SyncHealth> {
     q,
     sql`SELECT (SELECT max(finished_at) FROM abs_sync_run WHERE outcome = 'ok') AS last_ok,
                (SELECT min(started_at) FROM abs_sync_run) AS first_run,
-               (SELECT count(*)::int FROM abs_shipment WHERE status = 'UNKNOWN') AS unknown`,
+               (SELECT count(*)::int FROM abs_shipment WHERE status = 'UNKNOWN') AS unknown,
+               (SELECT count(*)::int FROM abs_shipment WHERE ${open}) AS open,
+               (SELECT count(*)::int FROM abs_shipment WHERE ${open} AND last_seen_at < ${staleBefore}::timestamptz) AS stale_open`,
   );
   const d = (v: unknown) => (v ? new Date(String(v)) : null);
-  return { lastOkAt: d(h?.last_ok), consecutiveFailures, firstRunAt: d(h?.first_run), unknownStatuses: Number(h?.unknown ?? 0) };
+  return {
+    lastOkAt: d(h?.last_ok),
+    consecutiveFailures,
+    firstRunAt: d(h?.first_run),
+    unknownStatuses: Number(h?.unknown ?? 0),
+    openShipments: Number(h?.open ?? 0),
+    staleOpenShipments: Number(h?.stale_open ?? 0),
+  };
 }
 
 /** After every scheduled tick in live mode. Never throws. */
