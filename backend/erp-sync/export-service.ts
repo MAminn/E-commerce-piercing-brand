@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray } from "drizzle-orm";
 
 import type { DatabaseClient } from "#root/shared/database/drizzle/db";
 import {
+  absOrderLink,
   category,
   order,
   orderBundle,
@@ -37,6 +38,15 @@ import { effectiveUnitPriceFromRow } from "#root/shared/pricing/effective-price"
  *
  * MONEY stays a decimal string exactly as stored. Nothing is converted to a
  * float on its way out.
+ *
+ * ABS. An order the ABS tracking links to its shipment (abs_order_link: the
+ * primary link, decided automatically or confirmed by a person) is exported
+ * as courier provider "abs" with that AWB in trackingNumber, so the ERP finds
+ * the order on an ABS closing statement, which names AWBs only. Only the AWB:
+ * no ABS status, so an order's version changes when it is linked, not on
+ * every ABS status change. Links waiting for review are not exported. Bosta
+ * and Fincart fields, when present, still win. The ERP must accept provider
+ * "abs" BEFORE this ships (its contract refuses unknown providers).
  */
 
 export const EXPORT_SCHEMA_VERSION = 1;
@@ -115,7 +125,7 @@ export type ExportedOrder = {
   /** True once the shop has put this order's units back on sale. */
   stockRestored: boolean;
   courier: {
-    provider: "bosta" | "fincart" | null;
+    provider: "bosta" | "fincart" | "abs" | null;
     trackingNumber: string | null;
     returnTrackingNumber: string | null;
     rawStatus: string | null;
@@ -153,8 +163,11 @@ export type CourierFields = Pick<
   | "fincartStatusUpdatedDate"
 >;
 
-/** Which courier holds the order and its raw status. Also used by the admin Excel export. */
-export function courierOf(o: CourierFields): ExportedOrder["courier"] {
+/**
+ * Which courier holds the order and its raw status. Also used by the admin Excel
+ * export. `absAwb`: the AWB of the order's primary ABS link (see ABS above).
+ */
+export function courierOf(o: CourierFields, absAwb: string | null = null): ExportedOrder["courier"] {
   if (o.bostaDeliveryId || o.bostaTrackingNumber || o.bostaStatus) {
     return {
       provider: "bosta",
@@ -177,6 +190,17 @@ export function courierOf(o: CourierFields): ExportedOrder["courier"] {
       statusUpdatedAt: iso(o.fincartStatusUpdatedDate),
     };
   }
+  if (absAwb) {
+    return {
+      provider: "abs",
+      trackingNumber: absAwb,
+      returnTrackingNumber: null,
+      rawStatus: null,
+      rawStatusCode: null,
+      rawSubStatus: null,
+      statusUpdatedAt: null,
+    };
+  }
   return {
     provider: null,
     trackingNumber: null,
@@ -194,6 +218,7 @@ export function buildOrderExport(
   items: readonly ItemRow[],
   bundles: readonly BundleRow[],
   logs: readonly LogRow[],
+  absAwb: string | null = null,
 ): ExportedOrder {
   const lines = [...items]
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
@@ -238,7 +263,7 @@ export function buildOrderExport(
     promoCodeId: o.promoCodeId,
     freeShippingApplied: Boolean(o.shippingQuote && (o.shippingQuote as { freeShippingApplied?: boolean }).freeShippingApplied),
     stockRestored: o.stockRestored,
-    courier: courierOf(o),
+    courier: courierOf(o, absAwb),
     lines,
     bundles: [...bundles]
       .sort((a, b) => a.id.localeCompare(b.id))
@@ -291,6 +316,13 @@ async function loadExports(db: DatabaseClient, orders: readonly OrderRow[]): Pro
       .from(orderLog)
       .where(inArray(orderLog.orderId, ids)),
   ];
+  // At most one per order (abs_order_link_primary_order_idx).
+  const absLinks = await db
+    .select({ orderId: absOrderLink.orderId, awb: absOrderLink.awb })
+    .from(absOrderLink)
+    .where(and(inArray(absOrderLink.orderId, ids), eq(absOrderLink.linkRole, "primary"), inArray(absOrderLink.state, ["auto", "confirmed"])));
+  const awbBy = new Map<string, string>();
+  for (const l of absLinks) if (l.orderId) awbBy.set(l.orderId, l.awb);
   const group = <T extends { orderId: string }>(rows: readonly T[]) => {
     const m = new Map<string, T[]>();
     for (const r of rows) {
@@ -303,7 +335,7 @@ async function loadExports(db: DatabaseClient, orders: readonly OrderRow[]): Pro
   const itemsBy = group(items);
   const bundlesBy = group(bundles);
   const logsBy = group(logs);
-  return orders.map((o) => buildOrderExport(o, itemsBy.get(o.id) ?? [], bundlesBy.get(o.id) ?? [], logsBy.get(o.id) ?? []));
+  return orders.map((o) => buildOrderExport(o, itemsBy.get(o.id) ?? [], bundlesBy.get(o.id) ?? [], logsBy.get(o.id) ?? [], awbBy.get(o.id) ?? null));
 }
 
 /**

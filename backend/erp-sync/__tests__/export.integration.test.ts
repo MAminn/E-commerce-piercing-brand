@@ -10,6 +10,7 @@ import { eq, inArray, like } from "drizzle-orm";
  *   • a hard-deleted order disappears from the digest — which is how the ERP
  *     detects deletions
  *   • products export their merchant SKU and cost without leaking anything else
+ *   • an order's primary ABS link (auto / confirmed) exports its AWB as courier "abs"
  */
 const TEST_DB_URL = process.env.TEST_DATABASE_URL;
 const describeIfDb = TEST_DB_URL ? describe : describe.skip;
@@ -20,6 +21,8 @@ describeIfDb("ERP export (integration)", () => {
   let svc: typeof import("../export-service");
 
   const TAG = "erp-export-it-";
+  /** Test AWBs (abs_shipment.awb is free text): a prefix no real ABS AWB has. */
+  const AWB = "ERPIT";
   const orderIds: string[] = [];
   let productIds: string[] = [];
   let categoryId: string;
@@ -76,6 +79,7 @@ describeIfDb("ERP export (integration)", () => {
 
   afterAll(async () => {
     if (!db) return;
+    await db.delete(schema.absShipment).where(like(schema.absShipment.awb, `${AWB}%`));
     if (orderIds.length) await db.delete(schema.order).where(inArray(schema.order.id, orderIds));
     if (productIds.length) await db.delete(schema.product).where(inArray(schema.product.id, productIds));
     await db.delete(schema.category).where(like(schema.category.slug, `${TAG}%`));
@@ -115,6 +119,45 @@ describeIfDb("ERP export (integration)", () => {
     const [after] = await svc.getOrdersForExport(db as never, [orderIds[0]!]);
     expect(after!.status).toBe("shipped");
     expect(after!.version).not.toBe(before!.version);
+  });
+
+  it("exports the AWB of the order's primary ABS link once it is decided; a link waiting for review or an exchange is not exported", async () => {
+    const id = orderIds[0]!;
+    await db.insert(schema.absShipment).values([
+      { awb: `${AWB}1`, status: "DELIVERED", raw: {} },
+      { awb: `${AWB}2`, status: "DELIVERED", raw: {} },
+    ]);
+    // An exchange parcel for the order and a primary link still waiting for a person: nothing exported.
+    await db.insert(schema.absOrderLink).values([
+      { awb: `${AWB}2`, orderId: id, linkRole: "exchange", state: "auto" },
+      { awb: `${AWB}1`, orderId: id, linkRole: "primary", state: "needs_review" },
+    ]);
+    const [waiting] = await svc.getOrdersForExport(db as never, [id]);
+    expect(waiting!.courier).toMatchObject({ provider: null, trackingNumber: null });
+
+    // Confirmed: provider "abs", the AWB, nothing else from ABS; the version changes; digest agrees.
+    await db.update(schema.absOrderLink).set({ state: "confirmed" }).where(eq(schema.absOrderLink.awb, `${AWB}1`));
+    const [linked] = await svc.getOrdersForExport(db as never, [id]);
+    expect(linked!.courier).toEqual({
+      provider: "abs",
+      trackingNumber: `${AWB}1`,
+      returnTrackingNumber: null,
+      rawStatus: null,
+      rawStatusCode: null,
+      rawSubStatus: null,
+      statusUpdatedAt: null,
+    });
+    expect(linked!.version).not.toBe(waiting!.version);
+    const digest = await svc.listOrderDigest(db as never, { limit: 1000 });
+    expect(digest.orders.find((o) => o.id === id)?.version).toBe(linked!.version);
+
+    // An ABS status change alone is not a change the ERP sees.
+    await db.update(schema.absShipment).set({ status: "RETURNED", statusRaw: "Returned" }).where(eq(schema.absShipment.awb, `${AWB}1`));
+    expect((await svc.getOrdersForExport(db as never, [id]))[0]!.version).toBe(linked!.version);
+
+    // Rejected: gone from the export again.
+    await db.update(schema.absOrderLink).set({ state: "rejected" }).where(eq(schema.absOrderLink.awb, `${AWB}1`));
+    expect((await svc.getOrdersForExport(db as never, [id]))[0]!.courier.provider).toBeNull();
   });
 
   it("a hard-deleted order leaves the digest", async () => {

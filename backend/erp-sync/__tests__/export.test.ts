@@ -163,6 +163,24 @@ describe("buildOrderExport", () => {
     expect(bosta.courier).toMatchObject({ provider: "bosta", trackingNumber: "BT1", rawStatusCode: "48" });
   });
 
+  it("exports the ABS AWB of the order's primary link as provider abs; Bosta / Fincart fields still win", () => {
+    const { order, items, logs } = fixture();
+    expect(buildOrderExport(order, items, [], logs, "14180712").courier).toEqual({
+      provider: "abs",
+      trackingNumber: "14180712",
+      returnTrackingNumber: null,
+      rawStatus: null,
+      rawStatusCode: null,
+      rawSubStatus: null,
+      statusUpdatedAt: null,
+    });
+    expect(buildOrderExport(order, items, [], logs).courier.provider).toBeNull();
+    const bosta = buildOrderExport({ ...(order as object), bostaTrackingNumber: "BT1" } as never, items, [], logs, "14180712");
+    expect(bosta.courier).toMatchObject({ provider: "bosta", trackingNumber: "BT1" });
+    // Linking the AWB is a change the ERP sees.
+    expect(orderVersion(buildOrderExport(order, items, [], logs, "14180712"))).not.toBe(orderVersion(buildOrderExport(order, items, [], logs)));
+  });
+
   it("has a stable version that changes with the content", () => {
     const { order, items, logs } = fixture();
     const v1 = orderVersion(buildOrderExport(order, items, [], logs));
